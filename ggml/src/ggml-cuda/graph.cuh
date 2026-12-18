@@ -5,6 +5,7 @@
 #include "common-context.cuh"
 
 #include <algorithm>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -45,6 +46,9 @@ struct ggml_cuda_graph {
         for (cudaGraphExec_t instance : instances) {
             CUDA_CHECK(cudaGraphExecDestroy(instance));
         }
+#ifdef GGML_USE_FTQ
+        ftq_handles.clear();
+#endif
     }
     // the ggml graph is captured as a series of CUDA graphs, so the GPU can run one chunk while the next is enqueued
     std::vector<ggml_cuda_graph_instance> instances;
@@ -53,6 +57,10 @@ struct ggml_cuda_graph {
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
     uint64_t uid = 0;
+    uint64_t ftq_evict_epoch = 0;
+#ifdef GGML_USE_FTQ
+    std::vector<std::shared_ptr<void>> ftq_handles;
+#endif
     int64_t last_used_time = 0;
     struct node_properties {
         ggml_tensor node;

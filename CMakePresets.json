@@ -90,6 +90,47 @@
     { "name": "x64-windows-sycl-release-f16", "inherits": [ "sycl-base", "release", "sycl_f16" ] },
 
     { "name": "x64-windows-vulkan-debug", "inherits": [ "base", "vulkan", "debug" ] },
-    { "name": "x64-windows-vulkan-release", "inherits": [ "base", "vulkan", "release" ] }
+    { "name": "x64-windows-vulkan-release", "inherits": [ "base", "vulkan", "release" ] },
+
+    {
+        "name": "ftq-macos-arm64-dev",
+        "inherits": [ "base", "release" ],
+        "cacheVariables": {
+            "GGML_METAL": "ON",
+            "GGML_CUDA": "OFF",
+            "GGML_FTQ": "ON",
+            "GGML_FTQ_USE_PACKAGE": "ON",
+            "CMAKE_PREFIX_PATH": "${sourceDir}/../FTQ/build/macos-arm64-dev/stage",
+            "CMAKE_INSTALL_RPATH": "@loader_path;@loader_path/..",
+            "GGML_CCACHE": "OFF",
+            "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+            "CMAKE_CXX_COMPILER_LAUNCHER": "ccache",
+            "CMAKE_OBJCXX_COMPILER_LAUNCHER": "ccache"
+        },
+        "environment": {
+            "CCACHE_BASEDIR": "${sourceDir}/..",
+            "CCACHE_NOHASHDIR": "1"
+        }
+    },
+    {
+        "name": "ftq-linux-x64-cuda-dev",
+        "inherits": [ "base", "release" ],
+        "cacheVariables": {
+            "GGML_CUDA": "ON",
+            "GGML_METAL": "OFF",
+            "CMAKE_CUDA_ARCHITECTURES": "120-real",
+            "GGML_FTQ": "ON",
+            "GGML_FTQ_USE_PACKAGE": "ON",
+            "CMAKE_PREFIX_PATH": "${sourceDir}/../FTQ/build/linux-x64-cuda-dev/stage",
+            "GGML_CCACHE": "OFF",
+            "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+            "CMAKE_CXX_COMPILER_LAUNCHER": "ccache",
+            "CMAKE_CUDA_COMPILER_LAUNCHER": "ccache"
+        },
+        "environment": {
+            "CCACHE_BASEDIR": "${sourceDir}/..",
+            "CCACHE_NOHASHDIR": "1"
+        }
+    }
   ]
 }

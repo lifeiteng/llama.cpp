@@ -8,6 +8,10 @@
 #include "unary-ops.h"
 #include "vec.h"
 
+#ifdef GGML_USE_FTQ
+#include "ftq.h"
+#endif
+
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -5587,6 +5591,12 @@ void ggml_compute_forward_get_rows(
     const ggml_tensor * src0 = dst->src[0];
 
     switch (src0->type) {
+#ifdef GGML_USE_FTQ
+        case GGML_TYPE_FTQ:
+            {
+                ggml_cpu_ftq_get_rows(params, dst);
+            } break;
+#endif
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:
@@ -6329,6 +6339,7 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_I32:
         case GGML_TYPE_I64:
         case GGML_TYPE_F64:
+        case GGML_TYPE_FTQ:
         case GGML_TYPE_COUNT:
             {
                 GGML_ABORT("fatal error");

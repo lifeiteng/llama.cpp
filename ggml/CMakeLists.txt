@@ -248,6 +248,10 @@ set   (GGML_METAL_STD "" CACHE STRING       "ggml: metal standard version (-std 
 set   (GGML_METAL_TARGET_OS "macos" CACHE STRING
                                             "ggml: metal -mtargetos OS name (macos, ios, xros, tvos)")
 option(GGML_OPENMP                          "ggml: use OpenMP"                                ON)
+option(GGML_FTQ                             "ggml: enable FTQ quantization support"           ON)
+option(GGML_FTQ_USE_PACKAGE                 "ggml: link prebuilt FTQ via find_package(ftq CONFIG) instead of add_subdirectory" OFF)
+set   (GGML_FTQ_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../FTQ" CACHE PATH
+                                            "ggml: path to the FTQ repository")
 option(GGML_OPENMP_FETCH                    "ggml: fetch LLVM OpenMP"                         OFF)
 option(GGML_RPC                             "ggml: use RPC"                                   OFF)
 option(GGML_SYCL                            "ggml: use SYCL"                                  OFF)

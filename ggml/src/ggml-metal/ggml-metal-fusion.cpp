@@ -3,6 +3,10 @@
 #include "ggml-metal-common.h"
 #include "ggml-metal-device.h"
 
+#ifdef GGML_USE_FTQ
+#include "ggml-metal-ftq.h"
+#endif
+
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 
@@ -638,9 +642,9 @@ struct ggml_metal_moe_reduce_match {
 };
 
 static bool ggml_metal_fusion_match_moe_reduce(
-        const ggml_cgraph * gf, int node_idx, const std::vector<ggml_op> & ops_all,
+        const ggml_cgraph * gf, int node_idx, const ggml_op * ops_all, int raw_count,
         ggml_metal_moe_reduce_match * match) {
-    if (match == nullptr || node_idx < 0 || node_idx + (int) ops_all.size() > gf->n_nodes) {
+    if (match == nullptr || ops_all == nullptr || node_idx < 0 || node_idx + raw_count > gf->n_nodes) {
         return false;
     }
 
@@ -650,7 +654,6 @@ static bool ggml_metal_fusion_match_moe_reduce(
     }
 
     // MUL, then one VIEW per expert, then one ADD per additional expert
-    const int raw_count     = (int) ops_all.size();
     const int n_expert_used = raw_count / 2;
 
     if (n_expert_used < 2 || n_expert_used > GGML_METAL_MOE_REDUCE_MAX_EXPERTS ||
@@ -726,7 +729,7 @@ static bool ggml_metal_fusion_match_moe_reduce(
     }
 
     const int outputs[1] = { node_idx + raw_count - 1 };
-    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, ops_all.data(), outputs, 1)) {
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, ops_all, outputs, 1)) {
         return false;
     }
 
@@ -747,7 +750,7 @@ static bool ggml_metal_fusion_check_moe_reduce(
     GGML_UNUSED(nodes);
 
     ggml_metal_moe_reduce_match match;
-    if (!ggml_metal_fusion_match_moe_reduce(gf, node_idxs[idx], fusion->ops_all, &match)) {
+    if (!ggml_metal_fusion_match_moe_reduce(gf, node_idxs[idx], fusion->ops_all.data(), (int) fusion->ops_all.size(), &match)) {
         return false;
     }
 
@@ -843,6 +846,173 @@ static bool ggml_metal_fusion_check_mul_mat_add(
         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
 }
 
+static bool ggml_metal_fusion_is_ftq(const struct ggml_tensor * node) {
+    return (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0]->type == GGML_TYPE_FTQ;
+}
+
+#ifdef GGML_USE_FTQ
+// FTQ MUL_MAT[_ID] + epilogue: the gate and up mat-muls do not read each other, so the elision checks are done here
+// the FTQ kernel reads x, ids, weights and biases while it writes dst, so dst may overlap only an in-place residual
+static bool ggml_metal_fusion_check_ftq(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    if (!ggml_metal_fusion_is_ftq(nodes[0])) {
+        return false;
+    }
+
+    const int n_ops = (int) fusion->ops.size();
+    const int out   = node_idxs[idx + n_ops - 1];
+    int outputs_buf[GGML_METAL_FUSION_MAX];
+    outputs_buf[0] = out;
+    for (size_t i = 0; i < fusion->outs.size(); ++i) {
+        const int off = fusion->outs[i];
+        GGML_ASSERT(off >= 0 && off < n_ops);
+        outputs_buf[i + 1] = node_idxs[idx + off];
+    }
+    const int n_outputs = 1 + (int) fusion->outs.size();
+
+    if (fusion->ops_all.size() > fusion->ops.size()) {
+        const int raw_start = node_idxs[idx];
+        const int raw_count = (int) fusion->ops_all.size();
+        const int raw_end   = raw_start + raw_count - 1;
+        if (raw_count > GGML_METAL_FUSION_MAX || raw_start + raw_count > gf->n_nodes || raw_end != out) {
+            return false;
+        }
+        int raw_idxs[GGML_METAL_FUSION_MAX];
+        for (int k = 0; k < raw_count; ++k) {
+            raw_idxs[k] = raw_start + k;
+        }
+        if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, fusion->ops_all.data(), outputs_buf, n_outputs)) {
+            return false;
+        }
+    } else {
+        if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, n_ops, fusion->ops.data(), outputs_buf, n_outputs)) {
+            return false;
+        }
+    }
+
+    ggml_metal_ftq_fused f;
+    if (!ggml_metal_ftq_fused_init(&f, nodes, n_ops) ||
+        !ggml_metal_ftq_fused_supported(&f, mode == GGML_METAL_FUSION_FULL)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return true;
+    }
+
+    const ggml_tensor * mm   = f.up;
+    const ggml_tensor * bias = f.up_bias;
+
+    const bool bias_in_place = !f.ext_up && f.gate == nullptr && f.up_add != nullptr && f.up_add->op == GGML_OP_ADD &&
+        bias->data == f.dst->data &&
+        ggml_are_same_shape(bias, f.dst) && ggml_are_same_stride(bias, f.dst);
+
+    // the in-place residual can also be the mat-mul input, so the sources are checked even then
+    const ggml_tensor * srcs[] = {
+        mm->src[0], mm->src[1], mm->src[2], f.gate ? f.gate->src[0] : nullptr, f.gate_bias, bias_in_place ? nullptr : bias,
+        f.pre_mm ? f.pre_mm->src[0] : nullptr, f.pre_mm ? f.pre_mm->src[1] : nullptr,
+    };
+
+    for (const ggml_tensor * src : srcs) {
+        if (src != nullptr && ggml_metal_fusion_overlap(f.dst, src)) {
+            return false;
+        }
+    }
+
+    if (f.pre_mm != nullptr) {
+        const ggml_tensor * pre_srcs[] = {
+            f.pre_mm->src[0], f.pre_mm->src[1], mm->src[0], mm->src[1], f.dst,
+        };
+        for (const ggml_tensor * src : pre_srcs) {
+            if (src != nullptr && ggml_metal_fusion_overlap(f.pre_mm, src)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+static bool ggml_metal_fusion_check_ftq_moe_reduce(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    if (nodes[0]->op != GGML_OP_MUL_MAT_ID || nodes[0]->src[0]->type != GGML_TYPE_FTQ) {
+        return false;
+    }
+
+    const int n_ops      = (int) fusion->ops.size();
+    const int raw_start  = node_idxs[idx];
+    const int raw_count  = (int) fusion->ops_all.size();
+    const int raw_end    = raw_start + raw_count - 1;
+    if (raw_count > GGML_METAL_FUSION_MAX || raw_start + raw_count > gf->n_nodes ||
+        node_idxs[idx + n_ops - 1] != raw_end || node_idxs[idx + 1] != raw_start + 1) {
+        return false;
+    }
+
+    const ggml_tensor * mm = nodes[0];
+    if (ggml_get_src_scale(mm, 0) != nullptr || mm->type != GGML_TYPE_F32 ||
+        mm->src[1]->type != GGML_TYPE_F32 || mm->src[2] == nullptr || mm->src[2]->type != GGML_TYPE_I32 ||
+        mm->ne[2] < 1) {
+        return false;
+    }
+
+    const bool has_add    = (raw_count & 1) == 0;
+    const int  reduce_len = raw_count - 1 - (has_add ? 1 : 0);
+
+    ggml_metal_moe_reduce_match match;
+    if (!ggml_metal_fusion_match_moe_reduce(gf, raw_start + 1, fusion->ops_all.data() + 1, reduce_len, &match)) {
+        return false;
+    }
+    if (match.experts != mm || (int) mm->ne[1] != match.experts->ne[1]) {
+        return false;
+    }
+
+    const ggml_tensor * res = nullptr;
+    const ggml_tensor * dst = match.dst;
+    if (has_add) {
+        const ggml_tensor * add = gf->nodes[raw_end];
+        if (add->op != GGML_OP_ADD || add->type != GGML_TYPE_F32 ||
+            (add->src[0] == match.dst) == (add->src[1] == match.dst)) {
+            return false;
+        }
+        res = (add->src[0] == match.dst) ? add->src[1] : add->src[0];
+        dst = add;
+        if (res->type != GGML_TYPE_F32 || !ggml_are_same_shape(res, match.dst) || !ggml_is_contiguous(res)) {
+            return false;
+        }
+    }
+
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    for (int k = 0; k < raw_count; ++k) {
+        raw_idxs[k] = raw_start + k;
+        if (gf->nodes[raw_idxs[k]]->op != fusion->ops_all[k]) {
+            return false;
+        }
+    }
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, fusion->ops_all.data(), &raw_end, 1)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (mm->ne[2] > 4) {
+            return false;
+        }
+        return ggml_metal_ftq_moe_reduce_supported(mm, match.weights, res, dst);
+    }
+
+    return true;
+}
+#endif
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -894,6 +1064,102 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 
+#ifdef GGML_USE_FTQ
+static const std::vector<ggml_op> ops_ftq_mm_id_add_id = { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID };
+static const std::vector<ggml_op> ops_ftq_mm_glu       = { GGML_OP_MUL_MAT, GGML_OP_GLU };
+static const std::vector<ggml_op> ops_ftq_mm_id_glu    = { GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+static const std::vector<ggml_op> ops_ftq_mm_mm_glu    = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU };
+static const std::vector<ggml_op> ops_ftq_mm_id_mm_id_glu = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+static const std::vector<ggml_op> ops_ftq_mm_add_glu = {
+    GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_GLU
+};
+static const std::vector<ggml_op> ops_ftq_mm_id_add_id_glu = {
+    GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_GLU
+};
+static const std::vector<ggml_op> ops_ftq_mm_view_glu = {
+    GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_GLU
+};
+static const std::vector<ggml_op> ops_ftq_mm_id_view_glu = {
+    GGML_OP_MUL_MAT_ID, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_GLU
+};
+static const std::vector<ggml_op> ops_ftq_mm_view_cont_glu = {
+    GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_GLU
+};
+static const std::vector<ggml_op> ops_ftq_mm_id_view_cont_glu = {
+    GGML_OP_MUL_MAT_ID, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_GLU
+};
+static const std::vector<ggml_op> ops_ftq_mm_view_cont_ext_glu = {
+    GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_GLU
+};
+static const std::vector<ggml_op> ops_ftq_mm_mm_view_cont_ext_glu = {
+    GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_GLU
+};
+static const std::vector<ggml_op> ops_ftq_mm_situ_lb = {
+    GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL,
+    GGML_OP_VIEW, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL
+};
+static const std::vector<ggml_op> ops_ftq_mm_id_situ_lb = {
+    GGML_OP_MUL_MAT_ID, GGML_OP_VIEW, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL,
+    GGML_OP_VIEW, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL
+};
+static const std::vector<ggml_op> ops_ftq_mm_situ = {
+    GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL,
+    GGML_OP_VIEW, GGML_OP_MUL
+};
+static const std::vector<ggml_op> ops_ftq_mm_id_situ = {
+    GGML_OP_MUL_MAT_ID, GGML_OP_VIEW, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL,
+    GGML_OP_VIEW, GGML_OP_MUL
+};
+
+#define FTQ_MOE_REDUCE_VIEWS_2 GGML_OP_VIEW, GGML_OP_VIEW
+#define FTQ_MOE_REDUCE_VIEWS_3 FTQ_MOE_REDUCE_VIEWS_2, GGML_OP_VIEW
+#define FTQ_MOE_REDUCE_VIEWS_4 FTQ_MOE_REDUCE_VIEWS_3, GGML_OP_VIEW
+#define FTQ_MOE_REDUCE_VIEWS_5 FTQ_MOE_REDUCE_VIEWS_4, GGML_OP_VIEW
+#define FTQ_MOE_REDUCE_VIEWS_6 FTQ_MOE_REDUCE_VIEWS_5, GGML_OP_VIEW
+#define FTQ_MOE_REDUCE_VIEWS_7 FTQ_MOE_REDUCE_VIEWS_6, GGML_OP_VIEW
+#define FTQ_MOE_REDUCE_VIEWS_8 FTQ_MOE_REDUCE_VIEWS_7, GGML_OP_VIEW
+
+#define FTQ_MOE_REDUCE_ADDS_2 GGML_OP_ADD
+#define FTQ_MOE_REDUCE_ADDS_3 FTQ_MOE_REDUCE_ADDS_2, GGML_OP_ADD
+#define FTQ_MOE_REDUCE_ADDS_4 FTQ_MOE_REDUCE_ADDS_3, GGML_OP_ADD
+#define FTQ_MOE_REDUCE_ADDS_5 FTQ_MOE_REDUCE_ADDS_4, GGML_OP_ADD
+#define FTQ_MOE_REDUCE_ADDS_6 FTQ_MOE_REDUCE_ADDS_5, GGML_OP_ADD
+#define FTQ_MOE_REDUCE_ADDS_7 FTQ_MOE_REDUCE_ADDS_6, GGML_OP_ADD
+#define FTQ_MOE_REDUCE_ADDS_8 FTQ_MOE_REDUCE_ADDS_7, GGML_OP_ADD
+
+#define DEFINE_FTQ_MOE_REDUCE_OPS(K) \
+    static const std::vector<ggml_op> ops_ftq_mm_id_moe_reduce_##K = { \
+        GGML_OP_MUL_MAT_ID, GGML_OP_MUL, FTQ_MOE_REDUCE_VIEWS_##K, FTQ_MOE_REDUCE_ADDS_##K \
+    }; \
+    static const std::vector<ggml_op> ops_ftq_mm_id_moe_reduce_##K##_add = { \
+        GGML_OP_MUL_MAT_ID, GGML_OP_MUL, FTQ_MOE_REDUCE_VIEWS_##K, FTQ_MOE_REDUCE_ADDS_##K, GGML_OP_ADD \
+    };
+
+DEFINE_FTQ_MOE_REDUCE_OPS(2)
+DEFINE_FTQ_MOE_REDUCE_OPS(3)
+DEFINE_FTQ_MOE_REDUCE_OPS(4)
+DEFINE_FTQ_MOE_REDUCE_OPS(5)
+DEFINE_FTQ_MOE_REDUCE_OPS(6)
+DEFINE_FTQ_MOE_REDUCE_OPS(7)
+DEFINE_FTQ_MOE_REDUCE_OPS(8)
+
+#undef DEFINE_FTQ_MOE_REDUCE_OPS
+#undef FTQ_MOE_REDUCE_ADDS_2
+#undef FTQ_MOE_REDUCE_ADDS_3
+#undef FTQ_MOE_REDUCE_ADDS_4
+#undef FTQ_MOE_REDUCE_ADDS_5
+#undef FTQ_MOE_REDUCE_ADDS_6
+#undef FTQ_MOE_REDUCE_ADDS_7
+#undef FTQ_MOE_REDUCE_ADDS_8
+#undef FTQ_MOE_REDUCE_VIEWS_2
+#undef FTQ_MOE_REDUCE_VIEWS_3
+#undef FTQ_MOE_REDUCE_VIEWS_4
+#undef FTQ_MOE_REDUCE_VIEWS_5
+#undef FTQ_MOE_REDUCE_VIEWS_6
+#undef FTQ_MOE_REDUCE_VIEWS_7
+#undef FTQ_MOE_REDUCE_VIEWS_8
+#endif
+
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
@@ -943,6 +1209,41 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
+
+#ifdef GGML_USE_FTQ
+    { GGML_METAL_FUSION_FTQ, ops_mul_mat_add,          {}, true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_id_add_id,     {}, true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_glu,           {}, true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_id_glu,        {}, true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_mm_glu,        {}, true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_id_mm_id_glu,  {}, true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_add_glu,       {}, true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_id_add_id_glu, {}, true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_view_glu,             {},  true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_id_view_glu,          {},  true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_view_cont_glu,        {},  true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_id_view_cont_glu,     {},  true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_view_cont_ext_glu,    {},  true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_mm_view_cont_ext_glu, {1}, true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_situ_lb,       {}, true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_id_situ_lb,    {}, true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_situ,          {}, true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ, ops_ftq_mm_id_situ,       {}, true, ggml_metal_fusion_check_ftq },
+    { GGML_METAL_FUSION_FTQ_MOE_REDUCE, ops_ftq_mm_id_moe_reduce_2,     {}, true, ggml_metal_fusion_check_ftq_moe_reduce },
+    { GGML_METAL_FUSION_FTQ_MOE_REDUCE, ops_ftq_mm_id_moe_reduce_2_add, {}, true, ggml_metal_fusion_check_ftq_moe_reduce },
+    { GGML_METAL_FUSION_FTQ_MOE_REDUCE, ops_ftq_mm_id_moe_reduce_3,     {}, true, ggml_metal_fusion_check_ftq_moe_reduce },
+    { GGML_METAL_FUSION_FTQ_MOE_REDUCE, ops_ftq_mm_id_moe_reduce_3_add, {}, true, ggml_metal_fusion_check_ftq_moe_reduce },
+    { GGML_METAL_FUSION_FTQ_MOE_REDUCE, ops_ftq_mm_id_moe_reduce_4,     {}, true, ggml_metal_fusion_check_ftq_moe_reduce },
+    { GGML_METAL_FUSION_FTQ_MOE_REDUCE, ops_ftq_mm_id_moe_reduce_4_add, {}, true, ggml_metal_fusion_check_ftq_moe_reduce },
+    { GGML_METAL_FUSION_FTQ_MOE_REDUCE, ops_ftq_mm_id_moe_reduce_5,     {}, true, ggml_metal_fusion_check_ftq_moe_reduce },
+    { GGML_METAL_FUSION_FTQ_MOE_REDUCE, ops_ftq_mm_id_moe_reduce_5_add, {}, true, ggml_metal_fusion_check_ftq_moe_reduce },
+    { GGML_METAL_FUSION_FTQ_MOE_REDUCE, ops_ftq_mm_id_moe_reduce_6,     {}, true, ggml_metal_fusion_check_ftq_moe_reduce },
+    { GGML_METAL_FUSION_FTQ_MOE_REDUCE, ops_ftq_mm_id_moe_reduce_6_add, {}, true, ggml_metal_fusion_check_ftq_moe_reduce },
+    { GGML_METAL_FUSION_FTQ_MOE_REDUCE, ops_ftq_mm_id_moe_reduce_7,     {}, true, ggml_metal_fusion_check_ftq_moe_reduce },
+    { GGML_METAL_FUSION_FTQ_MOE_REDUCE, ops_ftq_mm_id_moe_reduce_7_add, {}, true, ggml_metal_fusion_check_ftq_moe_reduce },
+    { GGML_METAL_FUSION_FTQ_MOE_REDUCE, ops_ftq_mm_id_moe_reduce_8,     {}, true, ggml_metal_fusion_check_ftq_moe_reduce },
+    { GGML_METAL_FUSION_FTQ_MOE_REDUCE, ops_ftq_mm_id_moe_reduce_8_add, {}, true, ggml_metal_fusion_check_ftq_moe_reduce },
+#endif
 };
 
 // ---- alloc deps -----------------------------------------------------------
@@ -996,6 +1297,11 @@ void ggml_metal_fusion_add_alloc_deps(
             if ((int) fusion.ops_all.size() <= best_raw) {
                 continue;
             }
+            // the FTQ patterns also match the gate/up/GLU and bias ops of non-FTQ models, which they must not affect
+            if ((fusion.id == GGML_METAL_FUSION_FTQ || fusion.id == GGML_METAL_FUSION_FTQ_MOE_REDUCE) &&
+                !ggml_metal_fusion_is_ftq(gf->nodes[i])) {
+                continue;
+            }
             if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
                 best = &fusion;
                 best_raw = (int) fusion.ops_all.size();
@@ -1014,7 +1320,9 @@ void ggml_metal_fusion_add_alloc_deps(
 static std::string ggml_metal_fusion_label(const ggml_metal_fusion * fusion) {
     GGML_ASSERT(fusion != nullptr);
 
-    std::string label;
+    // the FTQ entries share op sequences with other entries
+    std::string label =
+        (fusion->id == GGML_METAL_FUSION_FTQ || fusion->id == GGML_METAL_FUSION_FTQ_MOE_REDUCE) ? "FTQ:" : "";
     for (int j = 0; j < (int) fusion->ops.size(); j++) {
         if (j > 0) {
             label += '+';

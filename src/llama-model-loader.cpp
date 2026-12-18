@@ -41,6 +41,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q1_0:      name = LLAMA_FTYPE_PREFIX "Q1_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q2_0:      name = LLAMA_FTYPE_PREFIX "Q2_0"; break;
         case LLAMA_FTYPE_MOSTLY_F8_E4M3:   name = LLAMA_FTYPE_PREFIX "F8_E4M3"; break;
+        case LLAMA_FTYPE_MOSTLY_FTQ:       name = LLAMA_FTYPE_PREFIX "FTQ"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_0:      name = LLAMA_FTYPE_PREFIX "Q4_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_1:      name = LLAMA_FTYPE_PREFIX "Q4_1"; break;
         case LLAMA_FTYPE_MOSTLY_Q5_0:      name = LLAMA_FTYPE_PREFIX "Q5_0"; break;
@@ -874,6 +875,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_Q1_0:    ftype = LLAMA_FTYPE_MOSTLY_Q1_0;    break;
             case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
+            case GGML_TYPE_FTQ:     ftype = LLAMA_FTYPE_MOSTLY_FTQ;     break;
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
@@ -1479,14 +1481,31 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
             t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
             GGML_ASSERT(t_meta.ne[dim] >= 1);
-            if (dim == 0) {
-                t_meta.nb[dim] = ggml_type_size(type);
-            } else if (dim == 1) {
-                t_meta.nb[dim] = ggml_row_size(type, t_meta.ne[dim-1]);
-            } else {
-                t_meta.nb[dim] = t_meta.nb[dim-1]*t_meta.ne[dim-1];
+            if (type != GGML_TYPE_FTQ) {
+                if (dim == 0) {
+                    t_meta.nb[dim] = ggml_type_size(type);
+                } else if (dim == 1) {
+                    t_meta.nb[dim] = ggml_row_size(type, t_meta.ne[dim-1]);
+                } else {
+                    t_meta.nb[dim] = t_meta.nb[dim-1]*t_meta.ne[dim-1];
+                }
+                GGML_ASSERT(t_meta.nb[dim] >= 1);
             }
-            GGML_ASSERT(t_meta.nb[dim] >= 1);
+        }
+        if (type == GGML_TYPE_FTQ) {
+            if (tid == -1) {
+                throw std::runtime_error(format("%s: FTQ tensor '%s' missing from metadata", __func__, tn.str().c_str()));
+            }
+            const size_t total_bytes = gguf_get_tensor_size(metadata, tid);
+            const size_t n_mats      = (size_t) t_meta.ne[2]*(size_t) t_meta.ne[3];
+            if (n_mats == 0 || total_bytes == 0 || total_bytes % n_mats != 0) {
+                throw std::runtime_error(format("%s: invalid FTQ blob size for tensor '%s'", __func__, tn.str().c_str()));
+            }
+            const size_t blob_bytes = total_bytes/n_mats;
+            t_meta.nb[0] = 1;
+            t_meta.nb[1] = 0;
+            t_meta.nb[2] = blob_bytes;
+            t_meta.nb[3] = blob_bytes*(size_t) t_meta.ne[2];
         }
         ggml_set_name(&t_meta, tn.str().c_str());
 
@@ -1495,6 +1514,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         ggml_context * ctx = ctx_for_buft(buft);
         ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
         ggml_set_name(ret, tn.str().c_str());
+        if (type == GGML_TYPE_FTQ) {
+            for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
+                ret->nb[dim] = t_meta.nb[dim];
+            }
+        }
         return ret;
     }
 
@@ -1510,7 +1534,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     ggml_tensor t_meta = *cur;
-    if (flags & TENSOR_ALLOW_RESHAPE) {
+    if ((flags & TENSOR_ALLOW_RESHAPE) && cur->type == GGML_TYPE_FTQ) {
+        // FTQ blobs encode their 2D shape, only the original shape is valid
+        for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
+            if (t_meta.ne[dim] != (dim < ne.size() ? ne.begin()[dim] : 1)) {
+                throw std::runtime_error(format("%s: cannot reshape FTQ tensor '%s'", __func__, tn.str().c_str()));
+            }
+        }
+    } else if (flags & TENSOR_ALLOW_RESHAPE) {
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
             t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
             if (dim == 0) {
@@ -1544,6 +1575,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     struct ggml_tensor * tensor = ggml_dup_tensor(ctx, &t_meta);
     ggml_set_name(tensor, ggml_get_name(&t_meta));
+    if (tensor->type == GGML_TYPE_FTQ) {
+        for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
+            tensor->nb[dim] = t_meta.nb[dim];
+        }
+    }
 
     if (duplicated) {
         size_data += ggml_nbytes(&t_meta);

@@ -129,6 +129,11 @@ if (CUDAToolkit_FOUND)
                              ${GGML_SOURCES_CUDA}
                             )
 
+    if (TARGET ftq_cuda)
+        target_compile_definitions(ggml-cuda PRIVATE GGML_USE_FTQ)
+        target_link_libraries(ggml-cuda PRIVATE ftq_cuda ${GGML_FTQ_CORE_TARGET})
+    endif()
+
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
 
     if (GGML_CUDA_GRAPHS)

@@ -16,6 +16,10 @@
 #include "common.h"
 #include "tiled/tiled.h"
 
+#ifdef GGML_USE_FTQ
+#include "ftq.h"
+#endif
+
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
 #elif !defined(__FreeBSD__) && !defined(__NetBSD__) && !defined(__OpenBSD__)
@@ -304,6 +308,10 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot                  = ggml_vec_dot_f8_e4m3_f32,
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
+    },
+    [GGML_TYPE_FTQ] = {
+        // computed by ftq.cpp, the work size planning reads vec_dot_type
+        .vec_dot_type             = GGML_TYPE_F32,
     },
     [GGML_TYPE_Q2_K] = {
         .from_float               = quantize_row_q2_K,
@@ -1365,6 +1373,13 @@ void ggml_compute_forward_mul_mat(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
 
+#ifdef GGML_USE_FTQ
+    if (src0->type == GGML_TYPE_FTQ) {
+        ggml_cpu_ftq_mul_mat(params, dst);
+        return;
+    }
+#endif
+
     // the FWHT writes F32 only, a BF16 dst takes the general path
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref && dst->type == GGML_TYPE_F32) {
@@ -1737,6 +1752,13 @@ static void ggml_compute_forward_mul_mat_id(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids = dst->src[2];
+
+#ifdef GGML_USE_FTQ
+    if (src0->type == GGML_TYPE_FTQ) {
+        ggml_cpu_ftq_mul_mat_id(params, dst);
+        return;
+    }
+#endif
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -3090,6 +3112,11 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+#ifdef GGML_USE_FTQ
+                        if (node->src[0]->type == GGML_TYPE_FTQ) {
+                            cur = ggml_cpu_ftq_work_size(node, n_tasks);
+                        }
+#endif
                     } break;
                 case GGML_OP_MUL_MAT_ID:
                     {
@@ -3112,6 +3139,11 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+#ifdef GGML_USE_FTQ
+                        if (src0->type == GGML_TYPE_FTQ) {
+                            cur = ggml_cpu_ftq_work_size(node, n_tasks);
+                        }
+#endif
                     } break;
                 case GGML_OP_OUT_PROD:
                     {

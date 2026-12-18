@@ -1,4 +1,5 @@
 #include "ggml-vulkan-common.h"
+#include "ggml-vulkan-ftq.h"
 
 #include <numeric>
 
@@ -9662,6 +9663,17 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     ggml_tensor * src1 = dst->src[1];
     VK_LOG_DEBUG("ggml_vk_mul_mat(" << src0 << ", " << src1 << ", " << dst << ")");
 
+#ifdef GGML_USE_FTQ
+    if (src0->type == GGML_TYPE_FTQ) {
+        // ggml_vk_mul_mat_q_f16 only returns true when FP8 weight scaling is folded; FTQ passes F16.
+        ggml_vk_ftq_mul_mat(ctx, subctx, cgraph, node_idx,
+            +[](ggml_backend_vk_context * c, vk_context & s, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * d, bool split_m) {
+                (void) ggml_vk_mul_mat_q_f16(c, s, a, b, d, split_m);
+            });
+        return;
+    }
+#endif
+
     bool folded = false;
 
     switch (ggml_vk_mul_mat_path(ctx, dst)) {
@@ -10808,12 +10820,42 @@ bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx)
     return ggml_vk_use_mul_mat_vec_id(cgraph->nodes[node_idx]);
 }
 
+#ifdef GGML_USE_FTQ
+static void ggml_vk_ftq_fallback_mul_mat_id_f32(
+    ggml_backend_vk_context * ctx,
+    vk_context & subctx,
+    const ggml_tensor * src0,
+    const ggml_tensor * src1,
+    const ggml_tensor * ids,
+    ggml_tensor * dst) {
+    ggml_tensor fake_node = *dst;
+    fake_node.src[0] = const_cast<ggml_tensor *>(src0);
+    fake_node.src[1] = const_cast<ggml_tensor *>(src1);
+    fake_node.src[2] = const_cast<ggml_tensor *>(ids);
+    fake_node.src[3] = nullptr;
+    ggml_cgraph fake_graph{};
+    ggml_tensor * nodes[1] = { &fake_node };
+    fake_graph.nodes = nodes;
+    fake_graph.n_nodes = 1;
+    const int saved_fused = ctx->num_additional_fused_ops;
+    ctx->num_additional_fused_ops = 0;
+    ggml_vk_mul_mat_id(ctx, subctx, &fake_graph, 0);
+    ctx->num_additional_fused_ops = saved_fused;
+}
+#endif
+
 void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
     ggml_tensor * src2 = dst->src[2];
     VK_LOG_DEBUG("ggml_vk_mul_mat_id(" << src0 << ", " << src1 << ", " << src2 << ", " << dst << ")");
+#ifdef GGML_USE_FTQ
+    if (src0->type == GGML_TYPE_FTQ) {
+        ggml_vk_ftq_mul_mat_id(ctx, subctx, cgraph, node_idx, ggml_vk_ftq_fallback_mul_mat_id_f32);
+        return;
+    }
+#endif
     bool folded = false;
     if (ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
         ggml_vk_mul_mat_vec_id_q_f16(ctx, subctx, cgraph, node_idx);
@@ -13384,6 +13426,12 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
 }
 
 void ggml_vk_get_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+#ifdef GGML_USE_FTQ
+    if (src0->type == GGML_TYPE_FTQ) {
+        ggml_vk_ftq_get_rows(ctx, subctx, src0, src1, dst);
+        return;
+    }
+#endif
     const uint32_t src0_type_size = ggml_type_size(src0->type);
     const uint32_t src1_type_size = ggml_type_size(src1->type);
     const uint32_t dst_type_size = ggml_type_size(dst->type);
@@ -16722,6 +16770,9 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     ctx->gc.contexts.clear();
     ctx->pipeline_descriptor_set_requirements = 0;
     ctx->descriptor_set_idx = 0;
+#ifdef GGML_USE_FTQ
+    ggml_vk_ftq_graph_cleanup(ctx);
+#endif
 }
 
 void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
@@ -16736,6 +16787,9 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ggml_vk_synchronize(ctx);
 
     ggml_vk_graph_cleanup(ctx);
+#ifdef GGML_USE_FTQ
+    ggml_vk_ftq_context_cleanup(ctx);
+#endif
 
     ggml_vk_destroy_buffer(ctx->prealloc_x);
     ggml_vk_destroy_buffer(ctx->prealloc_y);
@@ -16810,6 +16864,11 @@ bool ggml_backend_buffer_is_vk(ggml_backend_buffer_t buffer) {
 void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     VK_LOG_MEMORY("ggml_backend_vk_buffer_free_buffer()");
     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
+#ifdef GGML_USE_FTQ
+    if (ctx->dev_buffer) {
+        ggml_vk_ftq_on_buffer_destroy(ctx->dev_buffer->device.get(), static_cast<VkBuffer>(ctx->dev_buffer->buffer));
+    }
+#endif
     ggml_vk_destroy_buffer(ctx->dev_buffer);
     delete ctx;
 }
@@ -16839,6 +16898,9 @@ void ggml_backend_vk_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_ten
 
     uint32_t val32 = (uint32_t)value * 0x01010101;
     ggml_vk_buffer_memset(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, val32, size);
+#ifdef GGML_USE_FTQ
+    ggml_vk_ftq_on_memset_tensor(buf->device.get(), static_cast<VkBuffer>(buf->buffer), vk_tensor_offset(tensor) + tensor->view_offs + offset, size);
+#endif
 }
 
 void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
@@ -16850,7 +16912,11 @@ void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor
         return;
     }
 
-    ggml_vk_buffer_write(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, size);
+    const size_t base_off = vk_tensor_offset(tensor) + tensor->view_offs;
+    ggml_vk_buffer_write(buf, base_off + offset, data, size);
+#ifdef GGML_USE_FTQ
+    ggml_vk_ftq_on_set_tensor(buf->device.get(), static_cast<VkBuffer>(buf->buffer), base_off + offset, tensor, base_off, data, size);
+#endif
 }
 
 void ggml_backend_vk_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset,
@@ -16864,7 +16930,11 @@ void ggml_backend_vk_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_ten
         return;
     }
 
-    ggml_vk_buffer_write_2d(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, stride_data, stride_tensor, size, n_copies);
+    const size_t base_off = vk_tensor_offset(tensor) + tensor->view_offs;
+    ggml_vk_buffer_write_2d(buf, base_off + offset, data, stride_data, stride_tensor, size, n_copies);
+#ifdef GGML_USE_FTQ
+    ggml_vk_ftq_on_set_tensor_2d(buf->device.get(), static_cast<VkBuffer>(buf->buffer), base_off + offset, tensor, base_off, data, size, n_copies, stride_tensor, stride_data);
+#endif
 }
 
 void ggml_backend_vk_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -16908,6 +16978,10 @@ bool ggml_backend_vk_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_
         vk_buffer dst_buf = dst_buf_ctx->dev_buffer;
 
         ggml_vk_buffer_copy(dst_buf, vk_tensor_offset(dst) + dst->view_offs, src_buf, vk_tensor_offset(src) + src->view_offs, ggml_nbytes(src));
+#ifdef GGML_USE_FTQ
+        ggml_vk_ftq_on_buffer_copy(dst_buf->device.get(), static_cast<VkBuffer>(dst_buf->buffer), vk_tensor_offset(dst) + dst->view_offs,
+                                   static_cast<VkBuffer>(src_buf->buffer), vk_tensor_offset(src) + src->view_offs, ggml_nbytes(src));
+#endif
 
         return true;
     }
@@ -16929,6 +17003,13 @@ void ggml_backend_vk_buffer_set_tensor_n(ggml_backend_buffer_t buffer, ggml_tens
         regions[i] = { ggml_vk_tensor_dev_buffer(tensors[i]), vk_tensor_offset(tensors[i]) + tensors[i]->view_offs + offsets[i], const_cast<void *>(data[i]), sizes[i] };
     }
     ggml_vk_buffer_write_n(regions.data(), n_tensors);
+#ifdef GGML_USE_FTQ
+    for (size_t i = 0; i < n_tensors; i++) {
+        const size_t base_off = vk_tensor_offset(tensors[i]) + tensors[i]->view_offs;
+        ggml_vk_ftq_on_set_tensor(regions[i].buf->device.get(), static_cast<VkBuffer>(regions[i].buf->buffer),
+                                  regions[i].offset, tensors[i], base_off, regions[i].host, regions[i].size);
+    }
+#endif
 
     UNUSED(buffer);
 }
@@ -16959,6 +17040,12 @@ bool ggml_backend_vk_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const ggm
                        ggml_vk_tensor_dev_buffer(srcs[i]), vk_tensor_offset(srcs[i]) + srcs[i]->view_offs, ggml_nbytes(srcs[i]) };
     }
     ggml_vk_buffer_copy_n(regions.data(), n_tensors);
+#ifdef GGML_USE_FTQ
+    for (size_t i = 0; i < n_tensors; i++) {
+        ggml_vk_ftq_on_buffer_copy(regions[i].dst->device.get(), static_cast<VkBuffer>(regions[i].dst->buffer), regions[i].dst_offset,
+                                   static_cast<VkBuffer>(regions[i].src->buffer), regions[i].src_offset, regions[i].size);
+    }
+#endif
     return true;
 
     UNUSED(buffer);
@@ -16970,6 +17057,11 @@ void ggml_backend_vk_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     // set all bytes of a u32 to the same 1 byte value
     uint32_t val32 = (uint32_t)value * 0x01010101;
     ggml_vk_buffer_memset(ctx->dev_buffer, 0, val32, buffer->size);
+#ifdef GGML_USE_FTQ
+    if (ctx->dev_buffer) {
+        ggml_vk_ftq_on_memset_tensor(ctx->dev_buffer->device.get(), static_cast<VkBuffer>(ctx->dev_buffer->buffer), 0, buffer->size);
+    }
+#endif
 }
 
 const char * ggml_backend_vk_buffer_type_name(ggml_backend_buffer_type_t buft) {
@@ -17131,7 +17223,11 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
 
     vk_buffer buf = buf_ctx->dev_buffer;
 
-    auto dst_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
+    auto base_off = vk_tensor_offset(tensor) + tensor->view_offs;
+    auto dst_offset = base_off + offset;
+#ifdef GGML_USE_FTQ
+    ggml_vk_ftq_on_set_tensor_2d(ctx->device.get(), static_cast<VkBuffer>(buf->buffer), dst_offset, tensor, base_off, data, size, n_copies, stride_tensor, stride_data);
+#endif
 
     bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
 
@@ -17254,9 +17350,16 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
 
         vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
 
-        ggml_vk_buffer_copy_async(compute_ctx, dst_buf, vk_tensor_offset(dst) + dst->view_offs,
-                                   src_buf_ctx->dev_buffer, vk_tensor_offset(src) + src->view_offs,
-                                   ggml_nbytes(src));
+        const size_t dst_off = vk_tensor_offset(dst) + dst->view_offs;
+        const size_t src_off = vk_tensor_offset(src) + src->view_offs;
+        const size_t nbytes  = ggml_nbytes(src);
+        ggml_vk_buffer_copy_async(compute_ctx, dst_buf, dst_off,
+                                   src_buf_ctx->dev_buffer, src_off,
+                                   nbytes);
+#ifdef GGML_USE_FTQ
+        ggml_vk_ftq_on_buffer_copy(dst_buf->device.get(), static_cast<VkBuffer>(dst_buf->buffer), dst_off,
+                                   static_cast<VkBuffer>(src_buf_ctx->dev_buffer->buffer), src_off, nbytes);
+#endif
         return true;
     }
 
@@ -17279,8 +17382,15 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
             (dst_buf->memory_property_flags & (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent)) ==
             (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
 
-        if ((backend_src == backend_dst || src_backend_synchronous) && backend_idle && dst_host_coherent && ggml_nbytes(src) <= max_cpu_copy_size) {
-            ggml_vk_buffer_write(dst_buf, vk_tensor_offset(dst) + dst->view_offs, src->data, ggml_nbytes(src));
+        const size_t dst_off = vk_tensor_offset(dst) + dst->view_offs;
+        const size_t nbytes  = ggml_nbytes(src);
+
+        if ((backend_src == backend_dst || src_backend_synchronous) && backend_idle && dst_host_coherent && nbytes <= max_cpu_copy_size) {
+            ggml_vk_buffer_write(dst_buf, dst_off, src->data, nbytes);
+#ifdef GGML_USE_FTQ
+            ggml_vk_ftq_on_set_tensor(dst_buf->device.get(), static_cast<VkBuffer>(dst_buf->buffer),
+                                      dst_off, dst, dst_off, src->data, nbytes);
+#endif
             return true;
         }
 
@@ -17296,9 +17406,14 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
             cpy_ctx = ggml_vk_get_compute_ctx(ctx);
         }
 
-        return ggml_vk_buffer_write_async(cpy_ctx, dst_buf,
-                                          vk_tensor_offset(dst) + dst->view_offs,
-                                          src->data, ggml_nbytes(src));
+        const bool ret = ggml_vk_buffer_write_async(cpy_ctx, dst_buf, dst_off, src->data, nbytes);
+#ifdef GGML_USE_FTQ
+        if (ret) {
+            ggml_vk_ftq_on_set_tensor(dst_buf->device.get(), static_cast<VkBuffer>(dst_buf->buffer),
+                                      dst_off, dst, dst_off, src->data, nbytes);
+        }
+#endif
+        return ret;
     }
 
     return false;
@@ -17471,6 +17586,11 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
         (base->op == GGML_OP_MUL_MAT_ID && base->src[3] != nullptr)) {
         return false;
     }
+#ifdef GGML_USE_FTQ
+    if (base->src[0] && base->src[0]->type == GGML_TYPE_FTQ) {
+        return ggml_vk_ftq_can_fuse(ctx, cgraph, node_idx, ops);
+    }
+#endif
 
     if ((ops.size() == 2 || ops.size() == 3 || ops.size() == 4) &&
         ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL) {
@@ -19816,6 +19936,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
                 ggml_type src0_type = op->src[0]->type;
+#ifdef GGML_USE_FTQ
+                if (src0_type == GGML_TYPE_FTQ) {
+                    return ggml_vk_ftq_supports_op(device, op);
+                }
+#endif
                 // matmul paths bind these at their raw offset
                 for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{op->src[0], op->src[1], ggml_get_src_scale(op, 0)}) {
                     if (t && (vk_tensor_offset(t) + t->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
@@ -19989,6 +20114,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_GET_ROWS:
             {
+#ifdef GGML_USE_FTQ
+                if (op->src[0]->type == GGML_TYPE_FTQ) {
+                    return ggml_vk_ftq_supports_op(device, op);
+                }
+#endif
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:
@@ -20939,6 +21069,10 @@ vk_device_struct::~vk_device_struct() {
     }
 
     VK_LOG_DEBUG("destroy device " << name);
+
+#ifdef GGML_USE_FTQ
+    ggml_vk_ftq_device_cleanup(this);
+#endif
 
     device.destroyFence(fence);
 

@@ -21,6 +21,10 @@
 #include "topk-moe.cuh"
 #include "unary.cuh"
 
+#ifdef GGML_USE_FTQ
+#include "ftq.cuh"
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <initializer_list>
@@ -49,6 +53,10 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     const bool is_mul_mat_id  = ffn_up->op == GGML_OP_MUL_MAT_ID  && ffn_gate->op == GGML_OP_MUL_MAT_ID  && glu->op == GGML_OP_GLU;
 
     GGML_ASSERT(ffn_up && ffn_gate && glu);
+
+    if (ffn_up->src[0]->type == GGML_TYPE_FTQ || ffn_gate->src[0]->type == GGML_TYPE_FTQ) {
+        return false;
+    }
 
     if (!is_mul_mat && !is_mul_mat_id) {
         return false;
@@ -120,6 +128,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
+    if (src0->type == GGML_TYPE_FTQ || (gate && gate->src[0]->type == GGML_TYPE_FTQ)) {
+        return false;
+    }
+
     const bool is_mul_mat_id = tensor->op == GGML_OP_MUL_MAT_ID;
 
     bool use_mul_mat_vec_f =
@@ -157,6 +169,10 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
+
+    if (src0->type == GGML_TYPE_FTQ) {
+        return false;
+    }
 
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
@@ -2008,6 +2024,472 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+#ifdef GGML_USE_FTQ
+static const ggml_tensor * ggml_cuda_ftq_get_bias_tensor(
+        const ggml_tensor * bias_node, const ggml_tensor * mul_node, ggml_op bias_op) {
+    if (bias_op == GGML_OP_ADD) {
+        if (bias_node->src[0] == mul_node) {
+            return bias_node->src[1];
+        }
+        if (bias_node->src[1] == mul_node) {
+            return bias_node->src[0];
+        }
+        return nullptr;
+    }
+    if (bias_op == GGML_OP_ADD_ID && bias_node->src[0] == mul_node && bias_node->src[2] == mul_node->src[2]) {
+        return bias_node->src[1];
+    }
+    return nullptr;
+}
+
+static bool ggml_cuda_ftq_packed_views(
+        const ggml_tensor * mm,
+        const ggml_tensor * gate_v,
+        const ggml_tensor * up_v,
+        bool *              out_swapped) {
+    if (!gate_v || !up_v || gate_v->op != GGML_OP_VIEW || up_v->op != GGML_OP_VIEW ||
+        gate_v->view_src != mm || up_v->view_src != mm) {
+        return false;
+    }
+    if (mm->ne[0] < 2 || (mm->ne[0] % 2) != 0) {
+        return false;
+    }
+    const int64_t n_ff = mm->ne[0] / 2;
+    auto half_ok = [&](const ggml_tensor * v) {
+        return v->type == mm->type &&
+               v->ne[0] == n_ff     && v->ne[1] == mm->ne[1] &&
+               v->ne[2] == mm->ne[2] && v->ne[3] == mm->ne[3] &&
+               v->nb[0] == mm->nb[0] && v->nb[1] == mm->nb[1] &&
+               v->nb[2] == mm->nb[2] && v->nb[3] == mm->nb[3];
+    };
+    if (!half_ok(gate_v) || !half_ok(up_v)) {
+        return false;
+    }
+    const size_t half_bytes = (size_t) n_ff * mm->nb[0];
+    if (gate_v->view_offs == 0 && up_v->view_offs == half_bytes) {
+        *out_swapped = false;
+        return true;
+    }
+    if (gate_v->view_offs == half_bytes && up_v->view_offs == 0) {
+        *out_swapped = true;
+        return true;
+    }
+    return false;
+}
+
+struct ggml_cuda_ftq_match {
+    enum Kind {
+        NONE = 0,
+        DUAL_GLU,            // Pattern 1: { op, bias_op, op, bias_op, GLU } or Pattern 2: { op, op, GLU }
+        PACKED_GLU,          // Pattern 3/3b/3c: { op, [VIEW, [CONT], VIEW, [CONT]], GLU }
+        EXT_UP_GLU,          // Pattern 3d/3e/3f: { MUL_MAT, [MUL_MAT], [VIEW, CONT], GLU }
+        MOE_WEIGHTED_REDUCE, // Pattern 5: { MUL_MAT_ID, MUL, k*VIEW, (k-1)*ADD, [ADD(res)] }
+        ADD,                 // Pattern 4: { op, bias_op }
+    };
+
+    Kind                kind           = NONE;
+    int                 skip           = 0;
+    ggml_op             bias_op        = GGML_OP_NONE;
+    ggml_tensor *       up             = nullptr;
+    ggml_tensor *       gate           = nullptr;
+    ggml_tensor *       pre_mm         = nullptr;
+    const ggml_tensor * up_bias        = nullptr;
+    const ggml_tensor * gate_bias      = nullptr;
+    const ggml_tensor * probs          = nullptr;
+    const ggml_tensor * residual       = nullptr;
+    ggml_tensor *       dst            = nullptr;
+    bool                packed_swapped = false;
+    bool                from_views     = false;
+};
+
+static bool ggml_cuda_ftq_match_fusion(const ggml_cgraph * cgraph, int i, ggml_cuda_ftq_match & out) {
+    out = {};
+    ggml_tensor * first = cgraph->nodes[i];
+    if ((first->op != GGML_OP_MUL_MAT && first->op != GGML_OP_MUL_MAT_ID) ||
+        !first->src[0] || first->src[0]->type != GGML_TYPE_FTQ) {
+        return false;
+    }
+
+    const ggml_op op = first->op;
+    const ggml_op bias_ops_dense[] = { GGML_OP_ADD };
+    const ggml_op bias_ops_moe[]   = { GGML_OP_ADD_ID };
+    const ggml_op * bias_candidates = (op == GGML_OP_MUL_MAT) ? bias_ops_dense : bias_ops_moe;
+    const int n_bias_candidates     = 1;
+
+    // Pattern 5: { GGML_OP_MUL_MAT_ID, MUL, k*VIEW, (k-1)*ADD, [ADD(residual)] }
+    if (op == GGML_OP_MUL_MAT_ID && i + 1 < cgraph->n_nodes) {
+        ggml_cuda_moe_weighted_reduction_match wr;
+        if (ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, wr) &&
+            wr.experts == first && wr.expert_scale == nullptr &&
+            wr.weights != nullptr && wr.dst != nullptr && first->type == GGML_TYPE_F32) {
+            const int base_count = 1 + wr.node_count;
+            if (base_count < 32) {
+                ggml_op ops[32];
+                for (int k = 0; k < base_count; ++k) {
+                    ops[k] = cgraph->nodes[i + k]->op;
+                }
+                const int res_idx = i + base_count;
+                if (base_count + 1 < 32 && res_idx < cgraph->n_nodes &&
+                    cgraph->nodes[res_idx]->op == GGML_OP_ADD &&
+                    cgraph->nodes[res_idx]->type == GGML_TYPE_F32) {
+                    ggml_tensor * add = cgraph->nodes[res_idx];
+                    if ((add->src[0] == wr.dst) != (add->src[1] == wr.dst)) {
+                        const ggml_tensor * res = (add->src[0] == wr.dst) ? add->src[1] : add->src[0];
+                        if (res->type == GGML_TYPE_F32 && ggml_are_same_shape(res, wr.dst) && ggml_is_contiguous(res)) {
+                            ops[base_count] = GGML_OP_ADD;
+                            if (ggml_can_fuse_subgraph(cgraph, i, base_count + 1, ops, &res_idx, 1)) {
+                                out.kind     = ggml_cuda_ftq_match::MOE_WEIGHTED_REDUCE;
+                                out.skip     = base_count;
+                                out.up       = first;
+                                out.probs    = wr.weights;
+                                out.residual = res;
+                                out.dst      = add;
+                                return true;
+                            }
+                        }
+                    }
+                }
+                const int moe_out_idx = i + base_count - 1;
+                if (ggml_can_fuse_subgraph(cgraph, i, base_count, ops, &moe_out_idx, 1)) {
+                    out.kind     = ggml_cuda_ftq_match::MOE_WEIGHTED_REDUCE;
+                    out.skip     = base_count - 1;
+                    out.up       = first;
+                    out.probs    = wr.weights;
+                    out.residual = nullptr;
+                    out.dst      = wr.dst;
+                    return true;
+                }
+            }
+        }
+    }
+
+    auto touches_interior_n = [&](const ggml_tensor * t, int n) {
+        for (const ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
+            for (int k = 0; k < n; ++k) {
+                if (cgraph->nodes[i + k] == cur) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    // Pattern 3b: { op, VIEW, CONT, VIEW, CONT, GLU } (skip = 5, Qwen4 Attn packed)
+    if (ggml_can_fuse_subgraph(cgraph, i, { op, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_GLU }, { i + 5 })) {
+        ggml_tensor * c1   = cgraph->nodes[i + 2];
+        ggml_tensor * c2   = cgraph->nodes[i + 4];
+        ggml_tensor * glu  = cgraph->nodes[i + 5];
+        ggml_tensor * g_c  = glu->src[0];
+        ggml_tensor * u_c  = glu->src[1];
+        const bool wired   = (g_c == c1 && u_c == c2) || (g_c == c2 && u_c == c1);
+        bool swapped       = false;
+        if (wired && g_c->type == GGML_TYPE_F32 && u_c->type == GGML_TYPE_F32 &&
+            g_c->src[0] != nullptr && u_c->src[0] != nullptr &&
+            ggml_are_same_shape(g_c, g_c->src[0]) && ggml_are_same_shape(u_c, u_c->src[0]) &&
+            ggml_cuda_ftq_packed_views(first, g_c->src[0], u_c->src[0], &swapped)) {
+            out.kind           = ggml_cuda_ftq_match::PACKED_GLU;
+            out.skip           = 5;
+            out.up             = first;
+            out.dst            = glu;
+            out.packed_swapped = swapped;
+            out.from_views     = true;
+            return true;
+        }
+    }
+
+    // Pattern 1: { op, bias_op, op, bias_op, GGML_OP_GLU } (skip = 4)
+    for (int bi = 0; bi < n_bias_candidates; ++bi) {
+        const ggml_op bias_op = bias_candidates[bi];
+        if (!ggml_can_fuse_subgraph(cgraph, i, { op, bias_op, op, bias_op, GGML_OP_GLU }, { i + 4 })) {
+            continue;
+        }
+        ggml_tensor * glu         = cgraph->nodes[i + 4];
+        ggml_tensor * gate_bias_n = glu->src[0];
+        ggml_tensor * up_bias_n   = glu->src[1];
+
+        ggml_tensor * gate_n = nullptr;
+        ggml_tensor * up_n   = nullptr;
+        if (gate_bias_n == cgraph->nodes[i + 1] && up_bias_n == cgraph->nodes[i + 3]) {
+            gate_n = cgraph->nodes[i];
+            up_n   = cgraph->nodes[i + 2];
+        } else if (gate_bias_n == cgraph->nodes[i + 3] && up_bias_n == cgraph->nodes[i + 1]) {
+            gate_n = cgraph->nodes[i + 2];
+            up_n   = cgraph->nodes[i];
+        } else {
+            continue;
+        }
+
+        if (!up_n->src[0] || up_n->src[0]->type != GGML_TYPE_FTQ ||
+            !gate_n->src[0] || gate_n->src[0]->type != GGML_TYPE_FTQ ||
+            up_n->src[1] != gate_n->src[1]) {
+            continue;
+        }
+
+        const ggml_tensor * up_bias   = ggml_cuda_ftq_get_bias_tensor(up_bias_n, up_n, bias_op);
+        const ggml_tensor * gate_bias = ggml_cuda_ftq_get_bias_tensor(gate_bias_n, gate_n, bias_op);
+        if (!up_bias || !gate_bias) {
+            continue;
+        }
+
+        if (touches_interior_n(up_bias, 5) || touches_interior_n(gate_bias, 5)) {
+            continue;
+        }
+
+        out.kind      = ggml_cuda_ftq_match::DUAL_GLU;
+        out.skip      = 4;
+        out.bias_op   = bias_op;
+        out.up        = up_n;
+        out.gate      = gate_n;
+        out.up_bias   = up_bias;
+        out.gate_bias = gate_bias;
+        out.dst       = glu;
+        return true;
+    }
+
+    // Pattern 3d: { MUL_MAT(z), MUL_MAT(qkv), VIEW, CONT, GLU } (skip = 4, DeltaNet w/ escaping qkv)
+    if (op == GGML_OP_MUL_MAT) {
+        const ggml_op ops_dnet[5] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_GLU };
+        const int     outs_dnet[2] = { i + 1, i + 4 };
+        if (ggml_can_fuse_subgraph(cgraph, i, 5, ops_dnet, outs_dnet, 2)) {
+            ggml_tensor * pre = cgraph->nodes[i + 1];
+            ggml_tensor * vw  = cgraph->nodes[i + 2];
+            ggml_tensor * c   = cgraph->nodes[i + 3];
+            ggml_tensor * glu = cgraph->nodes[i + 4];
+            if (pre->src[0] && pre->src[0]->type == GGML_TYPE_FTQ &&
+                pre->src[0] != first && pre->src[1] != first &&
+                vw->view_src == pre && c->src[0] == vw &&
+                c->type == GGML_TYPE_F32 && ggml_are_same_shape(c, vw) &&
+                glu->src[0] == first && glu->src[1] == c) {
+                out.kind    = ggml_cuda_ftq_match::EXT_UP_GLU;
+                out.skip    = 4;
+                out.up      = first;
+                out.pre_mm  = pre;
+                out.up_bias = vw;
+                out.dst     = glu;
+                return true;
+            }
+        }
+    }
+
+    // Pattern 3c: { op, VIEW, VIEW, GLU } (skip = 3, packed views)
+    if (ggml_can_fuse_subgraph(cgraph, i, { op, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_GLU }, { i + 3 })) {
+        ggml_tensor * glu = cgraph->nodes[i + 3];
+        bool swapped      = false;
+        if (ggml_cuda_ftq_packed_views(first, glu->src[0], glu->src[1], &swapped)) {
+            out.kind           = ggml_cuda_ftq_match::PACKED_GLU;
+            out.skip           = 3;
+            out.up             = first;
+            out.dst            = glu;
+            out.packed_swapped = swapped;
+            out.from_views     = true;
+            return true;
+        }
+    }
+
+    // Pattern 3e: { MUL_MAT, VIEW, CONT, GLU } (skip = 3, external up)
+    if (op == GGML_OP_MUL_MAT &&
+        ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_GLU }, { i + 3 })) {
+        ggml_tensor * vw  = cgraph->nodes[i + 1];
+        ggml_tensor * c   = cgraph->nodes[i + 2];
+        ggml_tensor * glu = cgraph->nodes[i + 3];
+        if (c->src[0] == vw && c->type == GGML_TYPE_F32 && ggml_are_same_shape(c, vw) &&
+            glu->src[0] == first && glu->src[1] == c && !touches_interior_n(vw->view_src, 4)) {
+            out.kind    = ggml_cuda_ftq_match::EXT_UP_GLU;
+            out.skip    = 3;
+            out.up      = first;
+            out.up_bias = vw;
+            out.dst     = glu;
+            return true;
+        }
+    }
+
+    // Pattern 2: { op, op, GGML_OP_GLU } (skip = 2)
+    if (ggml_can_fuse_subgraph(cgraph, i, { op, op, GGML_OP_GLU }, { i + 2 })) {
+        ggml_tensor * glu    = cgraph->nodes[i + 2];
+        ggml_tensor * gate_n = glu->src[0];
+        ggml_tensor * up_n   = glu->src[1];
+        const bool wired = (gate_n == cgraph->nodes[i] && up_n == cgraph->nodes[i + 1]) ||
+                           (gate_n == cgraph->nodes[i + 1] && up_n == cgraph->nodes[i]);
+        if (wired &&
+            up_n->src[0] && up_n->src[0]->type == GGML_TYPE_FTQ &&
+            gate_n->src[0] && gate_n->src[0]->type == GGML_TYPE_FTQ &&
+            up_n->src[1] == gate_n->src[1]) {
+            out.kind = ggml_cuda_ftq_match::DUAL_GLU;
+            out.skip = 2;
+            out.up   = up_n;
+            out.gate = gate_n;
+            out.dst  = glu;
+            return true;
+        }
+    }
+
+    // Pattern 3/3f: { op, GGML_OP_GLU } (packed [gate; up] or MUL_MAT external-up, skip = 1)
+    if (ggml_can_fuse_subgraph(cgraph, i, { op, GGML_OP_GLU }, { i + 1 })) {
+        ggml_tensor * glu = cgraph->nodes[i + 1];
+        if (glu->src[0] == first && glu->src[1] == nullptr && (first->src[0]->ne[1] % 2) == 0) {
+            out.kind = ggml_cuda_ftq_match::PACKED_GLU;
+            out.skip = 1;
+            out.up   = first;
+            out.dst  = glu;
+            return true;
+        }
+        if (op == GGML_OP_MUL_MAT && glu->src[0] == first && glu->src[1] != nullptr && glu->src[1] != first) {
+            out.kind    = ggml_cuda_ftq_match::EXT_UP_GLU;
+            out.skip    = 1;
+            out.up      = first;
+            out.up_bias = glu->src[1];
+            out.dst     = glu;
+            return true;
+        }
+    }
+
+    // Pattern 4: { op, bias_op } (skip = 1)
+    for (int bi = 0; bi < n_bias_candidates; ++bi) {
+        const ggml_op bias_op = bias_candidates[bi];
+        if (!ggml_can_fuse_subgraph(cgraph, i, { op, bias_op }, { i + 1 })) {
+            continue;
+        }
+        ggml_tensor * add = cgraph->nodes[i + 1];
+        const ggml_tensor * bias = ggml_cuda_ftq_get_bias_tensor(add, first, bias_op);
+        if (!bias) {
+            continue;
+        }
+        out.kind    = ggml_cuda_ftq_match::ADD;
+        out.skip    = 1;
+        out.bias_op = bias_op;
+        out.up      = first;
+        out.up_bias = bias;
+        out.dst     = add;
+        return true;
+    }
+
+    return false;
+}
+
+static int ggml_cuda_ftq_try_fuse_add(
+        ggml_backend_cuda_context * cuda_ctx,
+        const ggml_cgraph *         cgraph,
+        int                         i,
+        const ggml_tensor *         first,
+        ggml_op                     bias_op,
+        ggml_tensor *               add,
+        const ggml_tensor *         bias) {
+    if (!bias || !ggml_cuda_ftq_can_fuse_mul_mat_add(first, add, bias)) {
+        return 0;
+    }
+
+    const ggml_op op            = first->op;
+    const bool    is_full_bias  = (bias_op == GGML_OP_ADD) &&
+                                  (op == GGML_OP_MUL_MAT || ggml_are_same_shape(first, bias));
+    const bool    bias_in_place = is_full_bias && bias->data == add->data &&
+                                  (op == GGML_OP_MUL_MAT || ggml_are_same_stride(bias, add));
+    const ggml_tensor * may_alias = bias_in_place ? bias : nullptr;
+    const int           out_idx   = i + 1;
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, &out_idx, 1, may_alias)) {
+        return 0;
+    }
+    if (bias_in_place) {
+        for (int s = 0; s < 3; ++s) {
+            if (first->src[s] && ggml_cuda_tensors_overlap(add, first->src[s])) {
+                return 0;
+            }
+        }
+    }
+    return ggml_cuda_ftq_mul_mat_add(*cuda_ctx, first, bias, add) ? 1 : 0;
+}
+
+static int ggml_cuda_try_fuse_ftq(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_cuda_ftq_match match;
+    if (!ggml_cuda_ftq_match_fusion(cgraph, i, match)) {
+        return 0;
+    }
+
+    switch (match.kind) {
+        case ggml_cuda_ftq_match::MOE_WEIGHTED_REDUCE: {
+            if (!ggml_cuda_ftq_can_fuse_moe_weighted_reduce(match.up, match.probs, match.residual, match.dst)) {
+                return 0;
+            }
+            const bool res_inplace = match.residual != nullptr && match.residual->data == match.dst->data &&
+                                     (match.dst->ne[1] <= 1 || match.residual->nb[1] == match.dst->nb[1]);
+            const ggml_tensor * may_alias = res_inplace ? match.residual : nullptr;
+            const int out_idx = i + match.skip;
+            if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.skip + 1, &out_idx, 1, may_alias)) {
+                return 0;
+            }
+            if (res_inplace) {
+                const ggml_tensor * const srcs[4] = { match.up->src[0], match.up->src[1], match.up->src[2], match.probs };
+                for (const ggml_tensor * src : srcs) {
+                    if (src && ggml_cuda_tensors_overlap(match.dst, src)) {
+                        return 0;
+                    }
+                }
+            }
+            return ggml_cuda_ftq_moe_weighted_reduce(*cuda_ctx, match.up, match.probs, match.residual, match.dst) ? match.skip : 0;
+        }
+        case ggml_cuda_ftq_match::DUAL_GLU: {
+            const int out_idx = i + match.skip;
+            if (ggml_cuda_ftq_can_fuse_mul_mat_glu(match.up, match.gate, match.dst, match.up_bias, match.gate_bias) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.skip + 1, &out_idx, 1) &&
+                ggml_cuda_ftq_mul_mat_glu(*cuda_ctx, match.up, match.gate, match.up_bias, match.gate_bias, match.dst)) {
+                return match.skip;
+            }
+            if (match.skip == 4) {
+                ggml_tensor * first = cgraph->nodes[i];
+                if (ggml_can_fuse_subgraph(cgraph, i, { first->op, match.bias_op }, { i + 1 })) {
+                    ggml_tensor * add = cgraph->nodes[i + 1];
+                    const ggml_tensor * bias = ggml_cuda_ftq_get_bias_tensor(add, first, match.bias_op);
+                    return ggml_cuda_ftq_try_fuse_add(cuda_ctx, cgraph, i, first, match.bias_op, add, bias);
+                }
+            }
+            return 0;
+        }
+        case ggml_cuda_ftq_match::PACKED_GLU: {
+            const int out_idx = i + match.skip;
+            if (ggml_cuda_ftq_can_fuse_packed_glu(match.up, match.dst, match.packed_swapped, match.from_views) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.skip + 1, &out_idx, 1) &&
+                ggml_cuda_ftq_packed_glu(*cuda_ctx, match.up, match.dst, match.packed_swapped, match.from_views)) {
+                return match.skip;
+            }
+            return 0;
+        }
+        case ggml_cuda_ftq_match::EXT_UP_GLU: {
+            if (!ggml_cuda_ftq_can_fuse_ext_up_glu(match.up, match.pre_mm, match.up_bias, match.dst)) {
+                return 0;
+            }
+            if (match.pre_mm != nullptr) {
+                const int outs[2] = { i + 1, i + match.skip };
+                if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.skip + 1, outs, 2) ||
+                    ggml_cuda_tensors_overlap(match.pre_mm, match.dst) ||
+                    ggml_cuda_tensors_overlap(match.pre_mm, match.up->src[0]) ||
+                    ggml_cuda_tensors_overlap(match.pre_mm, match.up->src[1])) {
+                    return 0;
+                }
+            } else {
+                const bool up_inplace = match.up_bias->data == match.dst->data &&
+                                        (match.dst->ne[1] <= 1 || match.up_bias->nb[1] == match.dst->nb[1]);
+                const ggml_tensor * may_alias = up_inplace ? match.up_bias : nullptr;
+                const int out_idx = i + match.skip;
+                if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.skip + 1, &out_idx, 1, may_alias)) {
+                    return 0;
+                }
+                if (up_inplace &&
+                    (ggml_cuda_tensors_overlap(match.dst, match.up->src[0]) ||
+                     ggml_cuda_tensors_overlap(match.dst, match.up->src[1]))) {
+                    return 0;
+                }
+            }
+            return ggml_cuda_ftq_ext_up_glu(*cuda_ctx, match.up, match.pre_mm, match.up_bias, match.dst) ? match.skip : 0;
+        }
+        case ggml_cuda_ftq_match::ADD:
+            return ggml_cuda_ftq_try_fuse_add(cuda_ctx, cgraph, i, match.up, match.bias_op, match.dst, match.up_bias);
+        case ggml_cuda_ftq_match::NONE:
+            return 0;
+    }
+
+    return 0;
+}
+#endif // GGML_USE_FTQ
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2015,6 +2497,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+#ifdef GGML_USE_FTQ
+    if (node->src[0] && node->src[0]->type == GGML_TYPE_FTQ) {
+        if (int n = ggml_cuda_try_fuse_ftq(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+#endif
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
@@ -2633,6 +3123,17 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+#ifdef GGML_USE_FTQ
+        {
+            ggml_cuda_ftq_match ftq_match;
+            if (ggml_cuda_ftq_match_fusion(cgraph, i, ftq_match)) {
+                add_alloc_deps(i, i + ftq_match.skip);
+                i += ftq_match.skip;
+                continue;
+            }
+        }
+#endif // GGML_USE_FTQ
+
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];

@@ -128,7 +128,8 @@ static std::vector<tensor_config_t> get_tensor_configs(std::mt19937 & rng) {
 
     for (int i = 0; i < 100; ++i) {
         const enum ggml_type type = ggml_type(rng() % GGML_TYPE_COUNT);
-        if (ggml_type_size(type) == 0) {
+        // FTQ data must be valid FTQ blobs, see test-ftq
+        if (ggml_type_size(type) == 0 || type == GGML_TYPE_FTQ) {
             continue;
         }
 
@@ -1009,7 +1010,8 @@ static struct random_gguf_context_result get_random_gguf_context(ggml_backend_t 
         const enum ggml_type type = ggml_type(rng() % GGML_TYPE_COUNT);
         const size_t type_size = ggml_type_size(type);
 
-        if (type_size == 0) {
+        // FTQ data must be valid FTQ blobs, see test-ftq
+        if (type_size == 0 || type == GGML_TYPE_FTQ) {
             continue;
         }
 

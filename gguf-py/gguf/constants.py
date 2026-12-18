@@ -7862,6 +7862,7 @@ class GGMLQuantizationType(IntEnum):
     Q2_0    = 42
     F8_E4M3 = 43
     PTQ1_0  = 143
+    FTQ     = 202  # variable-size blobs, no fixed entry in GGML_QUANT_SIZES
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -7920,6 +7921,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q2_0          = 41  # except 1d tensors
     MOSTLY_F8_E4M3       = 42  # except 1d tensors
     MOSTLY_PTQ1_0        = 143  # except 1d tensors
+    MOSTLY_FTQ           = 202  # except 1d tensors
 
     GUESSED              = 1024  # not specified in the model file
 

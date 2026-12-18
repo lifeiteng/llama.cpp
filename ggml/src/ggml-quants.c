@@ -17,6 +17,10 @@
 #include <omp.h>
 #endif
 
+#ifdef GGML_USE_FTQ
+#include <ftq/ftq.h>
+#endif
+
 #define GROUP_MAX_EPS 1e-15f
 #define GROUP_MAX_EPS_IQ3_XXS 1e-8f
 #define GROUP_MAX_EPS_IQ2_S 1e-8f
@@ -5864,6 +5868,37 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_I64:
             // nothing to validate
             break;
+        case GGML_TYPE_FTQ:
+            {
+#ifdef GGML_USE_FTQ
+                const uint8_t * p = (const uint8_t *) data;
+                size_t off = 0;
+                if (nb < 64) {
+                    return false;
+                }
+                while (off < nb) {
+                    if (nb - off < 64) {
+                        return false;
+                    }
+                    ftq_blob_layout probe;
+                    memset(&probe, 0, sizeof(probe));
+                    if (ftq_blob_parse_header_bounded(p + off, (uint64_t)(nb - off), &probe) != FTQ_OK) {
+                        return false;
+                    }
+                    const uint64_t end = probe.blob_bytes;
+                    if (end == 0 || end > (uint64_t)(nb - off)) {
+                        return false;
+                    }
+                    ftq_tensor t;
+                    if (ftq_blob_read(p + off, end, &t) != FTQ_OK) {
+                        return false;
+                    }
+                    off += (size_t) end;
+                }
+#else
+                return false;
+#endif
+            } break;
         default:
             {
                 fprintf(stderr, "%s: invalid type %d\n", __func__, type);
