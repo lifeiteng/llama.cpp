@@ -6,6 +6,10 @@
 #import "ggml-metal-impl.h"
 #import "ggml-metal-common.h"
 
+#ifdef GGML_USE_FTQ
+#import "ggml-metal-ftq.h"
+#endif
+
 #include <Foundation/Foundation.h>
 
 #include <Metal/Metal.h>
@@ -901,6 +905,10 @@ void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
     [encoder->obj memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
+void * ggml_metal_encoder_raw(ggml_metal_encoder_t encoder) {
+    return encoder ? (void *) encoder->obj : NULL;
+}
+
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
     [encoder->obj endEncoding];
 }
@@ -1390,6 +1398,10 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
 void ggml_metal_device_free(ggml_metal_device_t dev) {
     assert(dev != NULL);
 
+#ifdef GGML_USE_FTQ
+    ggml_metal_ftq_device_free(dev);
+#endif
+
     @autoreleasepool {
         ggml_metal_fusion_info_free(dev->finfo);
 
@@ -1660,6 +1672,27 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             if (op->src[i] != NULL && op->src[i]->type == GGML_TYPE_BF16) {
                 return false;
             }
+        }
+    }
+
+    for (size_t i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] != NULL && op->src[i]->type == GGML_TYPE_FTQ) {
+#ifdef GGML_USE_FTQ
+            if (i != 0 || !dev->props.use_shared_buffers || !ggml_metal_ftq_supports_op(op)) {
+                return false;
+            }
+            // the blob headers are parsed on the CPU, so the weights cannot be in a private buffer
+            // note: weight_buft_supported probes with a zero-byte dummy buffer whose context is NULL
+            const struct ggml_tensor * w = op->src[0]->view_src ? op->src[0]->view_src : op->src[0];
+            if (w->buffer && w->buffer->context != NULL &&
+                w->buffer->buft->device && w->buffer->buft->device->context == dev &&
+                !ggml_metal_buffer_is_shared((ggml_metal_buffer_t) w->buffer->context)) {
+                return false;
+            }
+            return true;
+#else
+            return false;
+#endif
         }
     }
 
@@ -2428,6 +2461,9 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
         ggml_metal_device_rsets_rm(buf->dev, buf->rset);
 
         for (int i = 0; i < buf->n_buffers; i++) {
+#ifdef GGML_USE_FTQ
+            ggml_metal_ftq_evict_buffer(buf->dev, buf->buffers[i].metal);
+#endif
             [buf->buffers[i].metal release];
         }
 
@@ -2449,7 +2485,22 @@ bool ggml_metal_buffer_is_shared(ggml_metal_buffer_t buf) {
     return buf->is_shared;
 }
 
+#ifdef GGML_USE_FTQ
+static void ggml_metal_buffer_ftq_evict_tensor(ggml_metal_buffer_t buf, const struct ggml_tensor * tensor, size_t offset, size_t size) {
+    if (size == 0) {
+        return;
+    }
+    struct ggml_metal_buffer_id bid = ggml_metal_buffer_get_id(buf, tensor);
+    if (bid.metal != nil) {
+        ggml_metal_ftq_evict_range(buf->dev, bid.metal, bid.offs + offset, size);
+    }
+}
+#endif
+
 void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+#ifdef GGML_USE_FTQ
+    ggml_metal_buffer_ftq_evict_tensor(buf, tensor, offset, size);
+#endif
     if (buf->is_shared) {
         memset((char *) tensor->data + offset, value, size);
         return;
@@ -2478,6 +2529,9 @@ void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor
 }
 
 void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+#ifdef GGML_USE_FTQ
+    ggml_metal_buffer_ftq_evict_tensor(buf, tensor, offset, size);
+#endif
     if (buf->is_shared) {
         memcpy((char *) tensor->data + offset, data, size);
         return;
@@ -2602,6 +2656,16 @@ static bool ggml_metal_buffer_data_span(const void * const * data, const size_t 
 
 void ggml_metal_buffer_set_tensor_n(ggml_metal_buffer_t buf, struct ggml_tensor * const * tensors, const void * const * data,
         const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+#ifdef GGML_USE_FTQ
+    for (size_t i = 0; i < n_tensors; i++) {
+        if (sizes[i] == 0) {
+            continue;
+        }
+        ggml_backend_buffer_t tensor_buf_ggml = tensors[i]->view_src ? tensors[i]->view_src->buffer : tensors[i]->buffer;
+        ggml_metal_buffer_t tensor_buf = (ggml_metal_buffer_t) tensor_buf_ggml->context;
+        ggml_metal_buffer_ftq_evict_tensor(tensor_buf, tensors[i], offsets[i], sizes[i]);
+    }
+#endif
     if (buf->is_shared) {
         for (size_t i = 0; i < n_tensors; i++) {
             if (sizes[i] == 0) {
@@ -2720,6 +2784,10 @@ bool ggml_metal_buffer_cpy_tensor(ggml_metal_buffer_t buf_dst, const struct ggml
 
     const size_t size = ggml_nbytes(src);
 
+#ifdef GGML_USE_FTQ
+    ggml_metal_buffer_ftq_evict_tensor(buf_dst, dst, 0, size);
+#endif
+
     // if both buffers are shared, we can use memcpy directly
     if (buf_dst->is_shared && buf_src->is_shared) {
         memcpy(dst->data, src->data, size);
@@ -2760,6 +2828,14 @@ bool ggml_metal_buffer_cpy_tensor_n(ggml_metal_buffer_t buf_dst, const struct gg
     if (n_tensors == 0) {
         return true;
     }
+
+#ifdef GGML_USE_FTQ
+    for (size_t i = 0; i < n_tensors; ++i) {
+        ggml_backend_buffer_t dst_buf_ggml = dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
+        ggml_metal_buffer_t dst_buf_i = (ggml_metal_buffer_t) dst_buf_ggml->context;
+        ggml_metal_buffer_ftq_evict_tensor(dst_buf_i, dsts[i], 0, ggml_nbytes(srcs[i]));
+    }
+#endif
 
     bool all_shared = true;
     for (size_t i = 0; i < n_tensors; ++i) {
@@ -2825,6 +2901,11 @@ bool ggml_metal_buffer_cpy_tensor_n(ggml_metal_buffer_t buf_dst, const struct gg
 }
 
 void ggml_metal_buffer_clear(ggml_metal_buffer_t buf, uint8_t value) {
+#ifdef GGML_USE_FTQ
+    for (int i = 0; i < buf->n_buffers; i++) {
+        ggml_metal_ftq_evict_buffer(buf->dev, buf->buffers[i].metal);
+    }
+#endif
     if (buf->is_shared) {
         memset(buf->all_data, value, buf->all_size);
         return;

@@ -6,6 +6,10 @@
 #include "ggml-impl.h"
 #include "amx/amx.h"
 
+#ifdef GGML_USE_FTQ
+#include "ftq.h"
+#endif
+
 #include <cctype>
 #include <string>
 #include <vector>
@@ -437,6 +441,16 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             ggml_backend_cpu_is_extra_buffer_type(op->src[i]->buffer->buft)) {
             auto * buf_extra = (ggml::cpu::extra_buffer_type *) op->src[i]->buffer->buft->context;
             return buf_extra->supports_op(dev, op);
+        }
+    }
+
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (op->src[i] && op->src[i]->type == GGML_TYPE_FTQ) {
+#ifdef GGML_USE_FTQ
+            return i == 0 && ggml_cpu_ftq_supports_op(op);
+#else
+            return false;
+#endif
         }
     }
 

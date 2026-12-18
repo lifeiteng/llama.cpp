@@ -1254,6 +1254,10 @@ struct llama_moe_cache::impl {
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_cpu_weight)) {
                 continue;
             }
+            // FTQ tensors use variable-size blobs per expert and immutable WEIGHTS view caches
+            if (std::any_of(experts.begin(), experts.end(), [](const ggml_tensor * t) { return t->type == GGML_TYPE_FTQ; })) {
+                continue;
+            }
 
             const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) {
                 return ggml_backend_get_device(d.backend) == model.dev_layer(il);

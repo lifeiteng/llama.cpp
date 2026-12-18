@@ -61,6 +61,12 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
     target_compile_features(${GGML_CPU_NAME} PRIVATE c_std_11 cxx_std_17)
     target_include_directories(${GGML_CPU_NAME} PRIVATE . ggml-cpu)
 
+    if (GGML_FTQ AND DEFINED GGML_FTQ_CORE_TARGET AND TARGET ${GGML_FTQ_CORE_TARGET})
+        list(APPEND GGML_CPU_SOURCES ggml-cpu/ftq.cpp ggml-cpu/ftq.h)
+        target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_FTQ)
+        target_link_libraries(${GGML_CPU_NAME} PRIVATE ${GGML_FTQ_CORE_TARGET})
+    endif()
+
     if (APPLE AND GGML_ACCELERATE)
         find_library(ACCELERATE_FRAMEWORK Accelerate)
         if (ACCELERATE_FRAMEWORK)

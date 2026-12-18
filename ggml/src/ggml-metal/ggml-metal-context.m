@@ -7,6 +7,9 @@
 #import "ggml-metal-common.h"
 #import "ggml-metal-ops.h"
 #import "ggml-metal-fusion.h"
+#ifdef GGML_USE_FTQ
+#import "ggml-metal-ftq.h"
+#endif
 
 #import <Foundation/Foundation.h>
 
@@ -58,6 +61,7 @@ struct ggml_metal {
     int cb_start[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
 
     struct ggml_cgraph * gf;
+    bool has_ftq;
 
     // the callback given to the thread pool
     void (^encode_async)(size_t ith);
@@ -257,6 +261,11 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
         [ctx->cmd_buf_last waitUntilCompleted];
         ctx->cmd_buf_last = nil;
     }
+#ifdef GGML_USE_FTQ
+    if (!ggml_metal_ftq_synchronize(ctx->dev)) {
+        ctx->has_error = true;
+    }
+#endif
 
     // check status of all command buffers
     {
@@ -353,6 +362,17 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
                            size:size];
 
         [encoder endEncoding];
+
+#ifdef GGML_USE_FTQ
+        {
+            const struct ggml_tensor * dst_base = tensor->view_src ? tensor->view_src : tensor;
+            const bool is_ftq_or_weights = tensor->type == GGML_TYPE_FTQ ||
+                (dst_base->buffer && ggml_backend_buffer_get_usage(dst_base->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_metal_ftq_track_async_write(ctx->dev, (__bridge void *) bid_dst.metal, bid_dst.offs, size,
+                    (__bridge void *) cmd_buf, (__bridge void *) cmd_buf, is_ftq_or_weights);
+        }
+#endif
+
         [cmd_buf commit];
 
         [ctx->buf_refs addObject:buf_src];
@@ -399,6 +419,7 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
                            size:size];
 
         [encoder endEncoding];
+
         [cmd_buf commit];
 
         [ctx->buf_refs addObject:buf_dst];
@@ -429,7 +450,9 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
 
         ggml_metal_event_encode_signal(ctx_dst->ev_sync, sync_cmd_buf);
 
+#ifndef GGML_USE_FTQ
         [sync_cmd_buf commit];
+#endif
 
         [ctx_dst->cmd_bufs_ext addObject:sync_cmd_buf];
         ctx_dst->cmd_buf_last = sync_cmd_buf;
@@ -454,6 +477,17 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
         ggml_metal_event_t ev_cpy = ggml_metal_get_ev_cpy(ctx_src);
         ggml_metal_event_encode_signal(ev_cpy, cmd_buf);
 
+#ifdef GGML_USE_FTQ
+        {
+            const struct ggml_tensor * dst_base = dst->view_src ? dst->view_src : dst;
+            const bool is_ftq_or_weights = dst->type == GGML_TYPE_FTQ || src->type == GGML_TYPE_FTQ ||
+                (dst_base->buffer && ggml_backend_buffer_get_usage(dst_base->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_metal_ftq_track_async_write(ctx_dst->dev, (__bridge void *) bid_dst.metal, bid_dst.offs, ggml_nbytes(src),
+                    (__bridge void *) sync_cmd_buf, (__bridge void *) cmd_buf, is_ftq_or_weights);
+        }
+        [sync_cmd_buf commit];
+#endif
+
         [cmd_buf commit];
 
         // do not wait here for completion
@@ -469,6 +503,22 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
 
         return true;
     }
+}
+
+// FTQ encoders allocate temporary buffers, so the command buffer has to retain the resources it uses
+static bool ggml_metal_graph_has_ftq(const struct ggml_cgraph * gf) {
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const struct ggml_tensor * node = gf->nodes[i];
+        if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_GET_ROWS) &&
+            node->src[0] && node->src[0]->type == GGML_TYPE_FTQ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static id<MTLCommandBuffer> ggml_metal_new_cmd_buf(id<MTLCommandQueue> queue, bool retain_refs) {
+    return retain_refs ? [queue commandBuffer] : [queue commandBufferWithUnretainedReferences];
 }
 
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
@@ -563,6 +613,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // short-hand
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
 
+        const bool retain_refs = ggml_metal_graph_has_ftq(gf);
+        ctx->has_ftq = retain_refs;
+#ifdef GGML_USE_FTQ
+        if (retain_refs) {
+            // synchronize pending async blits (including from other contexts on the same device)
+            // before parsing updated FTQ blob headers on the CPU
+            if (!ggml_metal_ftq_synchronize(ctx->dev)) {
+                ctx->has_error = true;
+                return GGML_STATUS_FAILED;
+            }
+        }
+#endif
+
         // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
@@ -577,9 +640,17 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 }
                 i1 = MIN(i1, gf->n_nodes);
 
-                id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+                id<MTLCommandBuffer> cmd_buf = ggml_metal_new_cmd_buf(queue, retain_refs);
                 [cmd_buf retain];
+#ifdef GGML_USE_FTQ
+                if (retain_refs) {
+                    ggml_metal_ftq_enqueue_cmd_buf(ctx->dev, (__bridge void *) cmd_buf);
+                } else {
+                    [cmd_buf enqueue];
+                }
+#else
                 [cmd_buf enqueue];
+#endif
 
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
                         ctx->use_concurrency, false, ctx->debug_graph);
@@ -595,6 +666,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 ggml_metal_op_free(ctx_op);
 
+#ifdef GGML_USE_FTQ
+                if (retain_refs) {
+                    ggml_metal_ftq_untrack_cmd_buf(ctx->dev, (__bridge void *) cmd_buf);
+                }
+#endif
                 [cmd_buf commit];
 
                 // checked and released by ggml_metal_synchronize
@@ -611,7 +687,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // the main thread commits the first few commands immediately
         // cmd_buf[n_cb]
         {
-            id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+            id<MTLCommandBuffer> cmd_buf = ggml_metal_new_cmd_buf(queue, retain_refs);
             [cmd_buf retain];
 
             if (ctx->cmd_bufs[n_cb].obj) {
@@ -619,7 +695,15 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             }
             ctx->cmd_bufs[n_cb].obj = cmd_buf;
 
+#ifdef GGML_USE_FTQ
+            if (retain_refs) {
+                ggml_metal_ftq_enqueue_cmd_buf(ctx->dev, (__bridge void *) cmd_buf);
+            } else {
+                [cmd_buf enqueue];
+            }
+#else
             [cmd_buf enqueue];
+#endif
 
             ctx->encode_async(n_cb);
         }
@@ -629,8 +713,14 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
         // prepare the rest of the command buffers asynchronously (optional)
         // cmd_buf[0.. n_cb)
+#ifdef GGML_USE_FTQ
+        ggml_metal_cmd_buf_t * to_enqueue_ftq = retain_refs && n_cb > 0
+            ? (ggml_metal_cmd_buf_t *) malloc((size_t) n_cb * sizeof(ggml_metal_cmd_buf_t))
+            : NULL;
+        size_t n_enqueue_ftq = 0;
+#endif
         for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
-            id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+            id<MTLCommandBuffer> cmd_buf = ggml_metal_new_cmd_buf(queue, retain_refs);
             [cmd_buf retain];
 
             if (ctx->cmd_bufs[cb_idx].obj) {
@@ -641,13 +731,29 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             // always enqueue the first two command buffers
             // enqueue all of the command buffers if we don't need to abort
             if (cb_idx < 2 || ctx->abort_callback == NULL) {
+#ifdef GGML_USE_FTQ
+                if (retain_refs && to_enqueue_ftq != NULL) {
+                    to_enqueue_ftq[n_enqueue_ftq++] = (__bridge void *) cmd_buf;
+                } else {
+                    [cmd_buf enqueue];
+                }
+#else
                 [cmd_buf enqueue];
+#endif
 
                 // update the pointer to the last queued command buffer
                 // this is needed to implement synchronize()
                 ctx->cmd_buf_last = cmd_buf;
             }
         }
+#ifdef GGML_USE_FTQ
+        if (retain_refs && to_enqueue_ftq != NULL) {
+            if (n_enqueue_ftq > 0) {
+                ggml_metal_ftq_enqueue_cmd_bufs(ctx->dev, to_enqueue_ftq, n_enqueue_ftq);
+            }
+            free(to_enqueue_ftq);
+        }
+#endif
 
         dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
 
@@ -772,6 +878,17 @@ ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx) {
     return ctx->ev_cpy;
 }
 
+static inline void ggml_metal_ftq_maybe_untrack(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf) {
+#ifdef GGML_USE_FTQ
+    if (ctx->has_ftq) {
+        ggml_metal_ftq_untrack_cmd_buf(ctx->dev, (__bridge void *) cmd_buf);
+    }
+#else
+    (void) ctx;
+    (void) cmd_buf;
+#endif
+}
+
 void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
     // when fusion stats are collected the graph must be encoded by a single thread so the
     // counters are race-free; override whatever the caller requested
@@ -828,6 +945,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
         ggml_metal_op_free(ctx_op);
 
         if (cb_idx < 2 || ctx->abort_callback == NULL) {
+            ggml_metal_ftq_maybe_untrack(ctx, cmd_buf);
             [cmd_buf commit];
         }
     });

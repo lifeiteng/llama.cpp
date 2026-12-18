@@ -21,6 +21,17 @@ target_link_libraries(ggml-metal PRIVATE
                       ${METALKIT_FRAMEWORK}
                       )
 
+if (TARGET ftq_metal)
+    # the FTQ project enables OBJCXX, which would otherwise claim the .m files
+    set_source_files_properties(ggml-metal-device.m ggml-metal-context.m PROPERTIES LANGUAGE C COMPILE_OPTIONS "-xobjective-c")
+
+    # compiled by the C++ compiler, so OBJCXX does not have to be enabled for this directory
+    target_sources(ggml-metal PRIVATE ggml-metal-ftq.mm ggml-metal-ftq.h)
+    set_source_files_properties(ggml-metal-ftq.mm PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xobjective-c++;-fobjc-arc")
+    target_compile_definitions(ggml-metal PRIVATE GGML_USE_FTQ)
+    target_link_libraries(ggml-metal PRIVATE ftq_metal ${GGML_FTQ_CORE_TARGET})
+endif()
+
 if (GGML_METAL_NDEBUG)
     add_compile_definitions(GGML_METAL_NDEBUG)
 endif()

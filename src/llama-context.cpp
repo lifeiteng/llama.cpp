@@ -3487,6 +3487,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
+    // FTQ GPU backends dequantize all ne[2] expert blobs, so partial expert uploads would read uninitialized slots
+    if (src->type == GGML_TYPE_FTQ) {
+        return false;
+    }
+
     const ggml_tensor * ids = node->src[2];
     if (ggml_nelements(ids) == 0) {
         return true;

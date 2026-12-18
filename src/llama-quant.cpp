@@ -288,6 +288,9 @@ static void llama_tensor_dequantize_impl(ggml_type type,
 static bool tensor_allows_quantization(const llama_model_quantize_params * params, llm_arch arch, const ggml_tensor * tensor) {
     if (params->only_copy) { return false; }
 
+    // FTQ blobs have no generic dequantization, they are copied as-is
+    if (tensor->type == GGML_TYPE_FTQ) { return false; }
+
     // quantize only 2D+ tensors (matrices, experts, conv kernels)
     if (ggml_n_dims(tensor) < 2) { return false; }
 
@@ -3394,6 +3397,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     int nthread = params->nthread;
     if (nthread <= 0) { nthread = (int)std::thread::hardware_concurrency(); }
 
+    if (ftype == LLAMA_FTYPE_MOSTLY_FTQ) { throw std::runtime_error("FTQ models are produced by the FTQ encoder, not by llama-quantize\n"); }
     const ggml_type default_type = llama_ftype_get_default_type(ftype);
     if (default_type == GGML_TYPE_COUNT) { throw std::runtime_error(format("invalid output file type %d\n", ftype)); }
 
@@ -3813,6 +3817,11 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         // If we've decided to quantize to the same type the tensor is already in then there's nothing to do.
         bool quantize = cur_type != new_type;
 
+        if (quantize && (cur_type == GGML_TYPE_FTQ || new_type == GGML_TYPE_FTQ)) {
+            throw std::runtime_error(format("cannot convert tensor %s from %s to %s: FTQ tensors are produced by the FTQ encoder",
+                tensor->name, ggml_type_name(cur_type), ggml_type_name(new_type)));
+        }
+
         size_t new_size;
 
         if (params->dry_run) {
@@ -3833,9 +3842,13 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 new_size = tensor_size;
                 LLAMA_LOG_INFO("size = %.2f MiB\n", tensor_size/1024.0/1024.0);
 
-                // copy in slabs of whole rows, so that each slab can be validated
-                const size_t row_size   = ggml_row_size(tensor->type, tensor->ne[0]);
-                const size_t slab_size  = std::max<size_t>(row_size, (max_buf_size/row_size)*row_size);
+                // copy in slabs of whole rows (or whole FTQ blobs), so that each slab can be validated
+                const size_t unit_size = (tensor->type == GGML_TYPE_FTQ)
+                    ? tensor->nb[2]
+                    : ggml_row_size(tensor->type, tensor->ne[0]);
+                const size_t slab_size = unit_size > 0
+                    ? std::max<size_t>(unit_size, (max_buf_size/unit_size)*unit_size)
+                    : max_buf_size;
 
                 for (size_t offs = 0; offs < tensor_size; offs += slab_size) {
                     const size_t size = std::min(slab_size, tensor_size - offs);
@@ -4072,6 +4085,7 @@ void llama_quant_compute_types(
     llama_model_quantize_params local_params = *qs->params;
     local_params.ftype = ftype;
 
+    if (ftype == LLAMA_FTYPE_MOSTLY_FTQ) { throw std::runtime_error("FTQ models are produced by the FTQ encoder, not by llama-quantize\n"); }
     const ggml_type default_type = llama_ftype_get_default_type(ftype);
 
     // compute types

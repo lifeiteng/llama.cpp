@@ -10,6 +10,10 @@
 #include "ggml-metal-fusion.h"
 #include "ggml-metal-tuning.h"
 
+#ifdef GGML_USE_FTQ
+#include "ggml-metal-ftq.h"
+#endif
+
 #include <cassert>
 #include <algorithm>
 #include <limits>
@@ -19,10 +23,22 @@
 // TODO: dedup
 static constexpr int64_t GGML_METAL_MIN_THREADGROUPS = 128;
 
+#ifdef GGML_USE_FTQ
+// an FTQ op computes from a dequantized F16 copy of src0 in a scratch buffer, see ggml_metal_op_mul_mat_ftq
+static thread_local const ggml_tensor * g_ftq_w16_tensor = nullptr;
+static thread_local ggml_metal_buffer_id g_ftq_w16_bid   = { nullptr, 0 };
+#endif
+
 static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
     if (!t) {
         return { nullptr, 0 };
     }
+
+#ifdef GGML_USE_FTQ
+    if (t == g_ftq_w16_tensor) {
+        return g_ftq_w16_bid;
+    }
+#endif
 
     ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
 
@@ -44,6 +60,7 @@ struct ggml_metal_op {
         int  debug_graph) {
         this->dev             = dev;
         this->lib             = ggml_metal_device_get_library(dev);
+        this->cmd_buf         = cmd_buf;
         this->enc             = ggml_metal_encoder_init(cmd_buf, use_concurrency);
         this->mem_ranges      = ggml_mem_ranges_init(debug_graph);
         this->finfo           = finfo;
@@ -77,6 +94,9 @@ struct ggml_metal_op {
     }
 
     ggml_tensor * node(int i) const {
+        if (i == node_override_idx && node_override != nullptr) {
+            return node_override;
+        }
         assert(i >= 0 && i < (int) idxs.size());
         return ggml_graph_node(gf, idxs[i]);
     }
@@ -93,8 +113,13 @@ struct ggml_metal_op {
     // whether to attempt fusion; the toggle lives in the shared fusion debugging context owned
     // by the device (initialized from GGML_METAL_FUSION_DISABLE, overridable by the test)
     bool use_fusion() const {
-        return ggml_metal_fusion_info_enabled(finfo);
+        return !no_fusion && ggml_metal_fusion_info_enabled(finfo);
     }
+
+    // set while an op is encoded from a temporary copy of its sources, which the fusion checks cannot see
+    bool no_fusion = false;
+    ggml_tensor * node_override = nullptr;
+    int node_override_idx = -1;
 
     // record that a fusion fired, indexed by the matching table entry
     void count_fusions(const ggml_metal_fusion * fusion) const {
@@ -103,6 +128,7 @@ struct ggml_metal_op {
 
     ggml_metal_device_t  dev;
     ggml_metal_library_t lib;
+    ggml_metal_cmd_buf_t cmd_buf;
     ggml_metal_encoder_t enc;
     ggml_mem_ranges_t    mem_ranges;
 
@@ -3009,8 +3035,125 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+#ifdef GGML_USE_FTQ
+static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx);
+
+// FTQ borrows the open compute encoder ctx->enc across ops unless a blit encoder is needed for an unaligned M == 1 dst.
+// Contiguous 2D MUL_MAT (including M == 1) and MUL_MAT_ID run directly through FTQ GEMM / MoE GEMM; strided or
+// unaligned M == 1 MUL_MAT uses a gather/blit fallback, and remaining shapes dequantize to F16 for regular kernels.
+// A following ADD[_ID] or GLU (or SITU) matched by the fusion table runs in the FTQ kernel epilogue in ctx->enc.
+static int ggml_metal_op_mul_mat_ftq(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op   = ctx->node(idx);
+    ggml_tensor * src0 = op->src[0];
+
+    if (op->op == GGML_OP_MUL_MAT_ID) {
+        const int n_reduce = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_FTQ_MOE_REDUCE);
+        if (n_reduce > 1) {
+            const ggml_tensor * mm    = ctx->node(idx);
+            const ggml_tensor * mul   = ctx->node(idx + 1);
+            const ggml_tensor * probs = mul->src[1];
+            const ggml_tensor * dst   = ctx->node(idx + n_reduce - 1);
+            const ggml_tensor * res   = nullptr;
+            if (n_reduce == (int) mm->ne[1] + 2) {
+                const ggml_tensor * moe_out = ctx->node(idx + n_reduce - 2);
+                res = (dst->src[0] == moe_out) ? dst->src[1] : dst->src[0];
+            }
+            ggml_metal_ftq_encode_moe_reduce(ctx->dev, ctx->cmd_buf, ctx->enc, ctx->use_concurrency, mm, probs, res, dst);
+            return n_reduce;
+        }
+    }
+
+    const int n_fuse = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_FTQ);
+    if (n_fuse > 1) {
+        const ggml_tensor * nodes[GGML_METAL_FUSION_MAX];
+        for (int j = 0; j < n_fuse; ++j) {
+            nodes[j] = ctx->node(idx + j);
+        }
+
+        ggml_metal_ftq_fused f;
+        GGML_ASSERT(ggml_metal_ftq_fused_init(&f, nodes, n_fuse));
+
+        ggml_metal_ftq_encode_fused(ctx->dev, ctx->cmd_buf, ctx->enc, ctx->use_concurrency, &f);
+
+        return n_fuse;
+    }
+
+    ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
+    ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
+    ggml_metal_buffer_id bid_src2 = op->op == GGML_OP_MUL_MAT_ID ? ggml_metal_get_buffer_id(op->src[2]) : ggml_metal_buffer_id{ nullptr, 0 };
+
+    // Keep ctx->enc open across FTQ ops whenever the fast paths do not require a blit encoder.
+    const bool can_borrow = !(op->op == GGML_OP_MUL_MAT && ggml_nrows(op->src[1]) == 1 && (bid_dst.offs & 3u) != 0);
+
+    ggml_metal_buffer_id bid_w16 = { nullptr, 0 };
+    bool done = false;
+    if (can_borrow) {
+        done = ggml_metal_ftq_encode(ctx->dev, ctx->cmd_buf, ctx->enc, ctx->use_concurrency, op,
+                ggml_metal_get_buffer_id(src0), bid_src1, bid_src2, bid_dst, &bid_w16);
+        if (done) {
+            return 1;
+        }
+        if (ctx->use_concurrency) {
+            ggml_metal_op_concurrency_reset(ctx);
+        }
+    } else {
+        if (ctx->use_capture) {
+            ggml_metal_encoder_debug_group_pop(ctx->enc);
+        }
+        ggml_metal_encoder_end_encoding(ctx->enc);
+        ggml_metal_encoder_free(ctx->enc);
+
+        done = ggml_metal_ftq_encode(ctx->dev, ctx->cmd_buf, nullptr, false, op,
+                ggml_metal_get_buffer_id(src0), bid_src1, bid_src2, bid_dst, &bid_w16);
+
+        ctx->enc = ggml_metal_encoder_init(ctx->cmd_buf, ctx->use_concurrency);
+        if (ctx->mem_ranges) {
+            ggml_mem_ranges_reset(ctx->mem_ranges);
+        }
+        if (ctx->use_capture) {
+            ggml_metal_encoder_debug_group_push(ctx->enc, ggml_op_desc(op));
+        }
+
+        if (done) {
+            return 1;
+        }
+    }
+
+    ggml_tensor w16 = *src0;
+    w16.type  = GGML_TYPE_F16;
+    w16.nb[0] = ggml_type_size(GGML_TYPE_F16);
+    w16.nb[1] = w16.nb[0]*w16.ne[0];
+    w16.nb[2] = w16.nb[1]*w16.ne[1];
+    w16.nb[3] = w16.nb[2]*w16.ne[2];
+
+    ggml_tensor op_w16 = *op;
+    op_w16.src[0]    = &w16;
+    g_ftq_w16_tensor = &w16;
+    g_ftq_w16_bid    = bid_w16;
+    ctx->node_override     = &op_w16;
+    ctx->node_override_idx = idx;
+    ctx->no_fusion         = true;
+
+    const int n_w16 = op->op == GGML_OP_MUL_MAT ? ggml_metal_op_mul_mat_impl(ctx, idx) : ggml_metal_op_mul_mat_id_impl(ctx, idx);
+    GGML_ASSERT(n_w16 == 1);
+
+    ctx->no_fusion         = false;
+    ctx->node_override_idx = -1;
+    ctx->node_override     = nullptr;
+    g_ftq_w16_tensor       = nullptr;
+
+    return n_w16;
+}
+#endif
+
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+#ifdef GGML_USE_FTQ
+    if (op->src[0]->type == GGML_TYPE_FTQ) {
+        return ggml_metal_op_mul_mat_ftq(ctx, idx);
+    }
+#endif
 
     const int n_fuse = ggml_metal_op_mul_mat_impl(ctx, idx);
 
@@ -3262,6 +3405,12 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
 
 int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+#ifdef GGML_USE_FTQ
+    if (op->src[0]->type == GGML_TYPE_FTQ) {
+        return ggml_metal_op_mul_mat_ftq(ctx, idx);
+    }
+#endif
 
     const int n_fuse = ggml_metal_op_mul_mat_id_impl(ctx, idx);
 

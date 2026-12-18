@@ -5,6 +5,9 @@
 #include "fp8.cuh"
 #include "fusion.cuh"
 #include "fwht.cuh"
+#ifdef GGML_USE_FTQ
+#include "ftq.cuh"
+#endif
 #include "getrows.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -526,6 +529,12 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+
+#ifdef GGML_USE_FTQ
+    if (src0->type == GGML_TYPE_FTQ) {
+        return !ggml_cuda_ftq_node_graph_safe(dst);
+    }
+#endif
 
     if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
         return true;

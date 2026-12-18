@@ -782,6 +782,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_f8_e4m3,
         .from_float_ref           = (ggml_from_float_t) quantize_row_f8_e4m3_ref,
     },
+    [GGML_TYPE_FTQ] = {
+        .type_name                = "ftq",
+        .blck_size                = 1,
+        .type_size                = 1,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
     [GGML_TYPE_Q2_K] = {
         .type_name                = "q2_K",
         .blck_size                = QK_K,
@@ -1333,6 +1341,11 @@ size_t ggml_nbytes(const struct ggml_tensor * tensor) {
         }
     }
 
+    // FTQ: nb[2] is the byte size of one self-contained blob per 2D matrix
+    if (tensor->type == GGML_TYPE_FTQ && tensor->nb[2] > 0) {
+        return tensor->nb[2]*(size_t)tensor->ne[2]*(size_t)tensor->ne[3];
+    }
+
     size_t nbytes;
     const size_t blck_size = ggml_blck_size(tensor->type);
     if (blck_size == 1) {
@@ -1483,6 +1496,7 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_MXFP4:         wtype = GGML_TYPE_MXFP4; break;
         case GGML_FTYPE_MOSTLY_NVFP4:         wtype = GGML_TYPE_NVFP4; break;
         case GGML_FTYPE_MOSTLY_F8_E4M3:       wtype = GGML_TYPE_F8_E4M3; break;
+        case GGML_FTYPE_MOSTLY_FTQ:           wtype = GGML_TYPE_FTQ;   break;
         case GGML_FTYPE_MOSTLY_Q2_K:          wtype = GGML_TYPE_Q2_K;  break;
         case GGML_FTYPE_MOSTLY_Q3_K:          wtype = GGML_TYPE_Q3_K;  break;
         case GGML_FTYPE_MOSTLY_Q4_K:          wtype = GGML_TYPE_Q4_K;  break;
@@ -1511,10 +1525,22 @@ size_t ggml_tensor_overhead(void) {
 }
 
 bool ggml_is_transposed(const struct ggml_tensor * tensor) {
+    if (tensor->type == GGML_TYPE_FTQ) {
+        return false;
+    }
     return tensor->nb[0] > tensor->nb[1];
 }
 
+// FTQ blob layout: nb[0] = 1, nb[1] = 0, nb[2] = blob bytes, nb[3] = nb[2]*ne[2]
+static bool ggml_is_ftq_blob_layout(const struct ggml_tensor * tensor) {
+    return tensor->type == GGML_TYPE_FTQ && tensor->nb[1] == 0 &&
+           tensor->nb[3] == tensor->nb[2]*(size_t)tensor->ne[2];
+}
+
 static bool ggml_is_contiguous_m_n(const struct ggml_tensor * tensor, int m, int n) {
+    if (ggml_is_ftq_blob_layout(tensor)) {
+        return true;
+    }
     size_t next_nb = ggml_type_size(tensor->type);
     if (tensor->ne[0] != ggml_blck_size(tensor->type) && tensor->nb[0] != next_nb) {
         return false;
@@ -1563,11 +1589,18 @@ bool ggml_is_contiguous_to_3(const struct ggml_tensor * tensor) {
 }
 
 bool ggml_is_contiguously_allocated(const struct ggml_tensor * tensor) {
+    if (ggml_is_ftq_blob_layout(tensor)) {
+        return true;
+    }
     return ggml_nbytes(tensor) == ggml_nelements(tensor) * ggml_type_size(tensor->type)/ggml_blck_size(tensor->type);
 }
 
 bool ggml_is_permuted(const struct ggml_tensor * tensor) {
     static_assert(GGML_MAX_DIMS == 4, "GGML_MAX_DIMS is not 4 - update this function");
+
+    if (ggml_is_ftq_blob_layout(tensor)) {
+        return false;
+    }
 
     return tensor->nb[0] > tensor->nb[1] || tensor->nb[1] > tensor->nb[2] || tensor->nb[2] > tensor->nb[3];
 }
