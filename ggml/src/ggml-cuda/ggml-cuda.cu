@@ -31,6 +31,7 @@
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
+#include "ggml-cuda/ftq.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
@@ -1183,8 +1184,19 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+#ifdef GGML_USE_FTQ
+    ggml_cuda_ftq_evict(ctx->device, ctx->dev_ptr, ggml_backend_buffer_get_size(buffer));
+#endif
     delete ctx;
 }
+
+#ifdef GGML_USE_FTQ
+static inline void ggml_cuda_ftq_evict_if_weights(ggml_backend_buffer_t buffer, int device, const void * ptr, size_t size) {
+    if (buffer && size > 0 && ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        ggml_cuda_ftq_evict(device, ptr, size);
+    }
+}
+#endif
 
 static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer) {
     return buffer->iface.free_buffer == ggml_backend_cuda_buffer_free_buffer;
@@ -1221,6 +1233,9 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#ifdef GGML_USE_FTQ
+    ggml_cuda_ftq_evict_if_weights(buffer, ctx->device, (const char *) tensor->data + offset, size);
+#endif
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1229,6 +1244,9 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#ifdef GGML_USE_FTQ
+    ggml_cuda_ftq_evict_if_weights(buffer, ctx->device, (const char *) tensor->data + offset, size);
+#endif
 #ifdef GGML_USE_HIP
     if (size >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
             ctx->memcpy_host_to_device_staged(
@@ -1254,6 +1272,17 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#ifdef GGML_USE_FTQ
+    if (size > 0 && n_copies > 0) {
+        size_t span = size;
+        if (n_copies > 1) {
+            span = (stride_tensor == 0 || n_copies - 1 <= (SIZE_MAX - size) / stride_tensor)
+                ? ((n_copies - 1) * stride_tensor + size)
+                : SIZE_MAX;
+        }
+        ggml_cuda_ftq_evict_if_weights(buffer, ctx->device, (const char *) tensor->data + offset, span);
+    }
+#endif
 #ifdef GGML_USE_HIP
     if (size*n_copies >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
             ctx->memcpy_host_to_device_staged(
@@ -1281,6 +1310,11 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#ifdef GGML_USE_FTQ
+    for (size_t i = 0; i < n_tensors; i++) {
+        ggml_cuda_ftq_evict_if_weights(buffer, ctx->device, (const char *) tensors[i]->data + offsets[i], sizes[i]);
+    }
+#endif
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
@@ -1306,6 +1340,11 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#ifdef GGML_USE_FTQ
+    for (size_t i = 0; i < n_tensors; i++) {
+        ggml_cuda_ftq_evict_if_weights(buffer, ctx->device, (const char *) tensors[i]->data + offsets[i], sizes[i]);
+    }
+#endif
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_get_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
@@ -1331,6 +1370,10 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+#ifdef GGML_USE_FTQ
+        ggml_cuda_ftq_evict_if_weights(dst->view_src ? dst->view_src->buffer : dst->buffer,
+                                       dst_ctx->device, dst->data, ggml_nbytes(src));
+#endif
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
@@ -1377,6 +1420,13 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 #endif
 
     ggml_cuda_set_device(dst_ctx->device);
+#ifdef GGML_USE_FTQ
+    for (size_t i = 0; i < n_tensors; i++) {
+        ggml_backend_buffer_t dst_buf = dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
+        ggml_backend_cuda_buffer_context * dst_ctx_i = (ggml_backend_cuda_buffer_context *)dst_buf->context;
+        ggml_cuda_ftq_evict_if_weights(dst_buf, dst_ctx_i->device, dsts[i]->data, ggml_nbytes(srcs[i]));
+    }
+#endif
 
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
@@ -1404,6 +1454,9 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#ifdef GGML_USE_FTQ
+    ggml_cuda_ftq_evict_if_weights(buffer, ctx->device, ctx->dev_ptr, buffer->size);
+#endif
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1995,6 +2048,41 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 //}
 
+#ifdef GGML_USE_FTQ
+// a single src1 row uses the fused FTQ gemv, otherwise the weights are dequantized to F16 into a pool buffer
+// and the regular F16 path runs on the dequantized copy
+static void ggml_cuda_mul_mat_ftq(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_tensor * src0 = dst->src[0];
+    ggml_tensor * src1 = dst->src[1];
+
+    if (dst->op == GGML_OP_MUL_MAT && ggml_cuda_ftq_mul_mat_vec(ctx, src0, src1, dst)) {
+        return;
+    }
+
+    if (dst->op == GGML_OP_MUL_MAT_ID && ggml_cuda_ftq_mul_mat_id(ctx, dst)) {
+        return;
+    }
+
+    ggml_cuda_pool_alloc<half> w16_alloc(ctx.pool(), ggml_nelements(src0));
+    ggml_cuda_ftq_dequant_f16(ctx, src0, w16_alloc.get());
+
+    ggml_tensor w16 = *src0;
+    w16.type     = GGML_TYPE_F16;
+    w16.nb[0]    = ggml_type_size(GGML_TYPE_F16);
+    w16.nb[1]    = w16.nb[0]*w16.ne[0];
+    w16.nb[2]    = w16.nb[1]*w16.ne[1];
+    w16.nb[3]    = w16.nb[2]*w16.ne[2];
+    w16.data     = w16_alloc.get();
+    w16.view_src = nullptr;
+    w16.extra    = nullptr;
+
+    // callees may read the weights through dst->src[0]; avoid mutating the shared graph node
+    ggml_tensor dst_w16 = *dst;
+    dst_w16.src[0] = &w16;
+    ggml_cuda_op_mul_mat(ctx, &dst_w16);
+}
+#endif // GGML_USE_FTQ
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_ARGMAX:
@@ -2188,6 +2276,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+#ifdef GGML_USE_FTQ
+            if (dst->src[0]->type == GGML_TYPE_FTQ) {
+                ggml_cuda_mul_mat_ftq(ctx, dst);
+                break;
+            }
+#endif
             ggml_cuda_op_mul_mat(ctx, dst);
             break;
         case GGML_OP_OUT_PROD:
@@ -2387,6 +2481,9 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+#ifdef GGML_USE_FTQ
+    ggml_cuda_ftq_evict_if_weights(buf, cuda_ctx->device, (const char *) tensor->data + offset, size);
+#endif
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
@@ -2406,6 +2503,13 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+#ifdef GGML_USE_FTQ
+    if (n_copies > 0 && size > 0) {
+        const size_t span = (n_copies > 1 && stride_tensor > (SIZE_MAX - size) / (n_copies - 1))
+                            ? SIZE_MAX : ((n_copies - 1) * stride_tensor + size);
+        ggml_cuda_ftq_evict_if_weights(buf, cuda_ctx->device, (const char *) tensor->data + offset, span);
+    }
+#endif
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
@@ -2417,6 +2521,13 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+#ifdef GGML_USE_FTQ
+    if (n_copies > 0 && size > 0) {
+        const size_t span = (n_copies > 1 && stride_tensor > (SIZE_MAX - size) / (n_copies - 1))
+                            ? SIZE_MAX : ((n_copies - 1) * stride_tensor + size);
+        ggml_cuda_ftq_evict_if_weights(buf, cuda_ctx->device, (const char *) tensor->data + offset, span);
+    }
+#endif
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
@@ -2432,6 +2543,13 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     if (!ggml_backend_buffer_is_cuda(buf_src) || !ggml_backend_buffer_is_cuda(buf_dst)) {
         return false;
     }
+
+#ifdef GGML_USE_FTQ
+    {
+        ggml_backend_cuda_buffer_context * buf_ctx_dst_ev = (ggml_backend_cuda_buffer_context *) buf_dst->context;
+        ggml_cuda_ftq_evict_if_weights(buf_dst, buf_ctx_dst_ev->device, dst->data, ggml_nbytes(dst));
+    }
+#endif
 
     // device -> device copy
     ggml_backend_cuda_context * cuda_ctx_src = (ggml_backend_cuda_context *) backend_src->context;
@@ -2516,6 +2634,18 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             continue;
         }
 
+#ifdef GGML_USE_FTQ
+        // Only disable CUDA graphs if an FTQ node cannot hit the async pre-cached WEIGHTS path
+        if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0]->type == GGML_TYPE_FTQ) {
+            if (!ggml_cuda_ftq_node_graph_safe(node)) {
+                use_cuda_graph = false;
+                if (ggml_cuda_graph_debug_enabled()) {
+                    GGML_LOG_DEBUG("%s: disabling CUDA graphs due to non-graph-safe FTQ node\n", __func__);
+                }
+            }
+        }
+#endif
+
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -2550,7 +2680,16 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     graph->disable_fusion = disable_fusion;
     bool res = fusion_changed;
 
-    if (!fusion_changed && cgraph->uid != 0 &&
+#ifdef GGML_USE_FTQ
+    const uint64_t ftq_epoch = ggml_cuda_ftq_evict_epoch(cuda_ctx->device);
+    if (graph->ftq_evict_epoch != ftq_epoch) {
+        graph->ftq_evict_epoch = ftq_epoch;
+        res = true;
+    }
+#endif
+
+    if (!res &&
+        cgraph->uid != 0 &&
         cgraph->uid == graph->uid) {
         if (ggml_cuda_graph_debug_enabled()) {
             GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
@@ -2997,6 +3136,18 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             }
         }
     }
+#ifdef GGML_USE_FTQ
+    std::vector<std::shared_ptr<void>> ftq_handles;
+    if (use_cuda_graph && cuda_graph_update_required) {
+        if (!ggml_cuda_ftq_prepare_graph(*cuda_ctx, cgraph, &ftq_handles)) {
+            graph->warmup_complete = false;
+            graph->ftq_evict_epoch = 0;
+            use_cuda_graph = false;
+            cuda_graph_update_required = false;
+        }
+    }
+    ggml_cuda_ftq_capture_pin ftq_capture_pin((use_cuda_graph && cuda_graph_update_required) ? &ftq_handles : nullptr);
+#endif
 #endif // USE_CUDA_GRAPH
 
     if (use_cuda_graph && cuda_graph_update_required) {
@@ -3013,6 +3164,16 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
+
+#if defined(USE_CUDA_GRAPH) && defined(GGML_USE_FTQ)
+    if (use_cuda_graph && cuda_graph_update_required) {
+        if (!graph->ftq_handles.empty()) {
+            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        }
+        graph->ftq_handles = std::move(ftq_handles);
+        graph->ftq_evict_epoch = ggml_cuda_ftq_evict_epoch(cuda_ctx->device);
+    }
+#endif
 
     return GGML_STATUS_SUCCESS;
 }
@@ -3616,6 +3777,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             if (buft_ctx->device != dev_ctx->device) {
                 return false;
             }
+        }
+    }
+
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (op->src[i] && op->src[i]->type == GGML_TYPE_FTQ) {
+#ifdef GGML_USE_FTQ
+            return i == 0 && ggml_cuda_ftq_supports_op(op);
+#else
+            return false;
+#endif
         }
     }
 

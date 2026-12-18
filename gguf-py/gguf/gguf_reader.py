@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import os
+import struct
 import sys
 from collections import OrderedDict
 from typing import Any, Literal, NamedTuple, TypeVar, Union
@@ -362,9 +363,50 @@ class GGUFReader:
             for dim in dims.tolist():
                 n_elems *= int(dim)
             np_dims = tuple(reversed(dims.tolist()))
-            block_size, type_size = GGML_QUANT_SIZES[ggml_type]
-            n_bytes = n_elems * type_size // block_size
             data_offs = start_offs + int(offset_tensor[0])
+            if ggml_type == GGMLQuantizationType.FTQ:
+                dims_list = [int(d) for d in dims.tolist()]
+                if len(dims_list) < 2 or any(d <= 0 for d in dims_list):
+                    raise ValueError(f'FTQ tensor {tensor_name} has invalid shape {dims_list}')
+                n_mats = 1
+                for d in dims_list[2:]:
+                    n_mats *= d
+                if data_offs + 64 > self.data.nbytes:
+                    raise ValueError(f'FTQ tensor {tensor_name} header exceeds file size {self.data.nbytes}')
+                hdr = bytes(self._get(data_offs, np.uint8, 64))
+                if hdr[:4] != b'FTQ1' or struct.unpack_from('<I', hdr, 4)[0] != 1:
+                    raise ValueError(f'FTQ tensor {tensor_name} has invalid FTQ1 header')
+                rows, cols, flags, _rate_q3, lut_kind = struct.unpack_from('<IIIHB', hdr, 16)
+                if cols != dims_list[0] or rows != dims_list[1]:
+                    raise ValueError(
+                        f'FTQ tensor {tensor_name} shape ({dims_list[0]}, {dims_list[1]}) does not match header ({cols}, {rows})'
+                    )
+                payload_bytes, scales_bytes = struct.unpack_from('<QQ', hdr, 40)
+                has_lut = struct.unpack_from('<I', hdr, 60)[0]
+                if (has_lut & ~1) != 0:
+                    raise ValueError(f'FTQ tensor {tensor_name} has invalid LUT flag')
+                rmult = 128 if (flags & 2) else 16
+                cmult = 128 if (flags & 1) else 16
+                pr = ((rows + rmult - 1) // rmult) * rmult
+                pc = ((cols + cmult - 1) // cmult) * cmult
+                lut_sizes = {0: 2048, 1: 1024, 2: 4096, 3: 2048}
+                off = 64
+                off = (off + payload_bytes + 15) & ~15
+                off = (off + scales_bytes + 15) & ~15
+                if has_lut:
+                    if lut_kind not in lut_sizes:
+                        raise ValueError(f'FTQ tensor {tensor_name} has unknown lut_kind {lut_kind}')
+                    off = (off + lut_sizes[lut_kind] + 15) & ~15
+                if flags & 1:
+                    off = (off + pc // 8 + 15) & ~15
+                if flags & 2:
+                    off = (off + pr // 8 + 15) & ~15
+                if flags & 4:
+                    off = (off + (pr // 16) * 16 + 15) & ~15
+                n_bytes = off * n_mats
+            else:
+                block_size, type_size = GGML_QUANT_SIZES[ggml_type]
+                n_bytes = n_elems * type_size // block_size
             if data_offs + n_bytes > self.data.nbytes:
                 raise ValueError(f'Tensor {tensor_name} data exceeds file size {self.data.nbytes}')
             item_type: npt.DTypeLike
@@ -389,6 +431,10 @@ class GGUFReader:
             elif ggml_type == GGMLQuantizationType.I64:
                 item_count = n_elems
                 item_type = np.int64
+            elif ggml_type == GGMLQuantizationType.FTQ:
+                item_count = n_bytes
+                item_type = np.uint8
+                np_dims = (n_bytes,)
             else:
                 item_count = n_bytes
                 item_type = np.uint8

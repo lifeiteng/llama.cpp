@@ -3,6 +3,11 @@
 #include "ggml-impl.h"
 #include "gguf.h"
 
+#ifdef GGML_USE_FTQ
+#include <ftq/ftq.h>
+#endif
+
+#include <algorithm>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -355,6 +360,10 @@ struct gguf_reader {
         return start_offset;
     }
 
+    uint64_t remain() const {
+        return nbytes_remain;
+    }
+
     bool seek(uint64_t absolute_offset) const {
         const uint64_t end_offset = uint64_t(data_offset) + nbytes_remain;
         if (absolute_offset > end_offset) {
@@ -408,6 +417,98 @@ private:
     mutable uint64_t data_offset = 0;
     mutable uint64_t nbytes_remain = 0;
 };
+
+#ifdef GGML_USE_FTQ
+struct gguf_ftq_reader_ctx {
+    const struct gguf_reader * gr;
+    uint64_t data_start;
+};
+
+static ftq_status gguf_ftq_read_at(void * ctx, uint64_t offset, void * dst, uint64_t len) {
+    if (len == 0u) {
+        return FTQ_OK;
+    }
+    const auto * rctx = static_cast<const gguf_ftq_reader_ctx *>(ctx);
+    if (offset > UINT64_MAX - rctx->data_start || len > (uint64_t) SIZE_MAX) {
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
+    }
+    if (!rctx->gr->seek(rctx->data_start + offset) || !rctx->gr->read(dst, (size_t) len)) {
+        return FTQ_ERROR_BUFFER_TOO_SMALL;
+    }
+    return FTQ_OK;
+}
+#endif // GGML_USE_FTQ
+
+// FTQ tensors store one blob per 2D matrix, the blob size is read from the blob headers in the data section
+static bool gguf_init_ftq_strides(const struct gguf_reader & gr, struct gguf_context * ctx) {
+#ifdef GGML_USE_FTQ
+    const uint64_t data_start = ctx->offset;
+    const uint64_t data_bytes = gr.remain();
+    gguf_ftq_reader_ctx rctx { &gr, data_start };
+    ftq_reader reader;
+    ftq_reader_init_cb(&reader, data_bytes, gguf_ftq_read_at, &rctx);
+#endif
+    for (gguf_tensor_info & ti : ctx->info) {
+        if (ti.t.type != GGML_TYPE_FTQ) {
+            continue;
+        }
+#ifdef GGML_USE_FTQ
+        if (ti.t.ne[0] <= 0 || ti.t.ne[1] <= 0 || ti.t.ne[2] <= 0 || ti.t.ne[3] <= 0) {
+            GGML_LOG_ERROR("%s: FTQ tensor '%s' has non-positive dimensions\n", __func__, ti.t.name);
+            return false;
+        }
+        if (uint64_t(ti.t.ne[0]) > UINT32_MAX || uint64_t(ti.t.ne[1]) > UINT32_MAX) {
+            GGML_LOG_ERROR("%s: FTQ tensor '%s' dimensions exceed uint32_t\n", __func__, ti.t.name);
+            return false;
+        }
+        if (uint64_t(ti.t.ne[2]) > UINT64_MAX/uint64_t(ti.t.ne[3])) {
+            GGML_LOG_ERROR("%s: FTQ tensor '%s' is too large\n", __func__, ti.t.name);
+            return false;
+        }
+        const uint64_t n_mats = uint64_t(ti.t.ne[2])*uint64_t(ti.t.ne[3]);
+        if (n_mats > UINT32_MAX) {
+            GGML_LOG_ERROR("%s: FTQ tensor '%s' has too many matrices\n", __func__, ti.t.name);
+            return false;
+        }
+        if (ti.offset > data_bytes || n_mats > (data_bytes - ti.offset) / 64ull) {
+            GGML_LOG_ERROR("%s: FTQ tensor '%s' exceeds GGUF data bounds\n", __func__, ti.t.name);
+            return false;
+        }
+        ftq_span_info span_info;
+        ftq_span_info_init(&span_info);
+        const ftq_status st = ftq_inspect_span(
+            &reader,
+            ti.offset,
+            (uint32_t)n_mats,
+            (uint32_t)ti.t.ne[1],
+            (uint32_t)ti.t.ne[0],
+            0u,
+            FTQ_INSPECT_REQUIRE_UNIFORM_STRIDE,
+            &span_info,
+            nullptr, 0u,
+            nullptr, 0u);
+        if (st != FTQ_OK) {
+            GGML_LOG_ERROR("%s: failed to inspect FTQ tensor '%s': %s\n", __func__, ti.t.name, ftq_strerror(st));
+            return false;
+        }
+        const uint64_t blob_bytes = span_info.uniform_stride;
+        if (blob_bytes == 0 || blob_bytes > SIZE_MAX/n_mats) {
+            GGML_LOG_ERROR("%s: FTQ tensor '%s' has invalid blob size\n", __func__, ti.t.name);
+            return false;
+        }
+        ti.t.nb[0] = 1;
+        ti.t.nb[1] = 0;
+        ti.t.nb[2] = blob_bytes;
+        ti.t.nb[3] = blob_bytes*ti.t.ne[2];
+#else
+        GGML_UNUSED(gr);
+        GGML_LOG_ERROR("%s: tensor '%s' has type FTQ but ggml was built without FTQ support\n", __func__, ti.t.name);
+        return false;
+#endif // GGML_USE_FTQ
+    }
+
+    return gr.seek(ctx->offset);
+}
 
 struct gguf_context * gguf_init_empty(void) {
     return new gguf_context;
@@ -783,6 +884,11 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
     // store the current file offset - this is where the data section starts
     ctx->offset = gr.tell();
 
+    if (!gguf_init_ftq_strides(gr, ctx)) {
+        gguf_free(ctx);
+        return nullptr;
+    }
+
     // compute the total size of the data section, taking into account the alignment
     {
         ctx->size = 0;
@@ -906,6 +1012,12 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             }
 
             ggml_set_name(cur, info.t.name);
+
+            if (cur->type == GGML_TYPE_FTQ) {
+                for (int j = 0; j < GGML_MAX_DIMS; ++j) {
+                    cur->nb[j] = info.t.nb[j];
+                }
+            }
 
             // point the data member to the appropriate location in the binary blob using the tensor info
             if (!params.no_alloc) {
@@ -1425,6 +1537,12 @@ void gguf_set_tensor_type(struct gguf_context * ctx, const char * name, enum ggm
     struct ggml_tensor * tensor = &ctx->info[tensor_id].t;
     const size_t  type_size = ggml_type_size(type);
     const int64_t blck_size = ggml_blck_size(type);
+
+    if (tensor->type == GGML_TYPE_FTQ || type == GGML_TYPE_FTQ) {
+        // FTQ strides depend on the blob size and cannot be derived from the shape
+        GGML_ASSERT(tensor->type == type && "cannot convert to or from FTQ");
+        return;
+    }
 
     tensor->type = type;
     GGML_ASSERT(tensor->ne[0] % blck_size == 0 && "tensor row size not divisible by block size of new type");
