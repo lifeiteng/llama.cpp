@@ -401,7 +401,7 @@ typedef std::weak_ptr<vk_buffer_struct> vk_buffer_ref;
 
 struct ggml_backend_vk_buffer_type_context {
     std::string name;
-    vk_device device;
+    vk_device_ref device;
 };
 
 struct vk_command_buffer {
@@ -1315,6 +1315,7 @@ struct vk_semaphore {
 };
 
 struct vk_event {
+    vk_device device;
     std::vector<vk::Event> events_free; // Events available for reuse
     std::vector<vk::Event> events_submitted; // Events that are fully submitted and can be reused on next synchronize
     vk::Event event;

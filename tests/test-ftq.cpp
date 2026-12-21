@@ -125,6 +125,7 @@ static ftq_status test_ftq_get_rows_f32(
 #include <vector>
 
 #if !defined(_WIN32)
+#include <cerrno>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -3205,6 +3206,240 @@ static bool test_vk_blob_shape_mismatch(const backend_run & br) {
     return true;
 }
 
+static int run_vk_clean_exit_subtest(const char * target_dev_name) {
+#if !defined(_WIN32)
+    // Registered before backend enumeration so LIFO runs it after ICD atexit handlers
+    // (e.g. libEGL_nvidia.so.0 -> dlclose(libnvidia-eglcore.so)), helping expose any
+    // leaked Vulkan driver worker threads that wake up before process termination.
+    if (std::atexit([]() { usleep(300000); }) != 0) {
+        fprintf(stderr, "std::atexit registration failed\n");
+        return 4;
+    }
+#endif
+    ggml_backend_dev_t vk_dev = nullptr;
+    ggml_backend_t vk_be      = nullptr;
+    ggml_backend_t cuda_be    = nullptr;
+    std::string chosen_name;
+    const bool want_exact = target_dev_name != nullptr && target_dev_name[0] != '\0';
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const char * name = ggml_backend_dev_name(dev);
+        if (!name) {
+            continue;
+        }
+        if (!vk_be && (want_exact ? (std::strcmp(name, target_dev_name) == 0) : (std::strstr(name, "Vulkan") != nullptr))) {
+            vk_be = ggml_backend_dev_init(dev, nullptr);
+            if (vk_be) {
+                vk_dev = dev;
+                chosen_name = name;
+            }
+        } else if (!cuda_be && std::strstr(name, "CUDA") != nullptr) {
+            cuda_be = ggml_backend_dev_init(dev, nullptr);
+        }
+    }
+    if (!vk_be) {
+        if (cuda_be) {
+            ggml_backend_free(cuda_be);
+        }
+        if (want_exact) {
+            fprintf(stderr, "requested Vulkan backend %s not found in subtest\n", target_dev_name);
+            return 5;
+        }
+        fprintf(stderr, "no Vulkan backend in subtest\n");
+        return 0;
+    }
+
+    ftq::ThreadPool pool(2);
+    ftq_case c{ "clean_exit", 128, 128, 1, FTQ_BPW_4_000, 0, 0, {} };
+    if (!ftq_case_encode(c, pool, 42)) {
+        if (cuda_be) {
+            ggml_backend_free(cuda_be);
+        }
+        ggml_backend_free(vk_be);
+        return 2;
+    }
+
+    ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx_w = ggml_init(ip);
+    ggml_context * ctx   = ggml_init(ip);
+    ggml_tensor * tw = ftq_new_tensor(ctx_w, c);
+    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, vk_be);
+    if (!buf_w) {
+        ggml_free(ctx);
+        ggml_free(ctx_w);
+        if (cuda_be) {
+            ggml_backend_free(cuda_be);
+        }
+        ggml_backend_free(vk_be);
+        fprintf(stderr, "clean_exit buf_w allocation failed\n");
+        return 6;
+    }
+    ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(tw, c.data.data(), 0, c.data.size());
+
+    ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.K, 1);
+    ggml_tensor * mm = ggml_mul_mat(ctx, tw, tx);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, vk_be);
+    if (!buf) {
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx);
+        ggml_free(ctx_w);
+        if (cuda_be) {
+            ggml_backend_free(cuda_be);
+        }
+        ggml_backend_free(vk_be);
+        fprintf(stderr, "clean_exit buf allocation failed\n");
+        return 7;
+    }
+    std::vector<float> x((size_t) c.K, 0.25f);
+    ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
+
+    // Verify backend event can outlive ggml_backend_free(vk_be) safely (vk_event retains vk_device).
+    ggml_backend_event_t ev_before = ggml_backend_event_new(vk_dev);
+    ggml_backend_event_t ev_after  = ggml_backend_event_new(vk_dev);
+    if (!ev_before || !ev_after) {
+        if (ev_before) ggml_backend_event_free(ev_before);
+        if (ev_after)  ggml_backend_event_free(ev_after);
+        ggml_backend_buffer_free(buf);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx);
+        ggml_free(ctx_w);
+        if (cuda_be) {
+            ggml_backend_free(cuda_be);
+        }
+        ggml_backend_free(vk_be);
+        fprintf(stderr, "clean_exit event creation failed\n");
+        return 8;
+    }
+    ggml_backend_event_free(ev_before);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, mm);
+    const ggml_status st = ggml_backend_graph_compute(vk_be, gf);
+    ggml_backend_synchronize(vk_be);
+
+    ggml_backend_buffer_free(buf);
+    ggml_backend_buffer_free(buf_w);
+    ggml_free(ctx);
+    ggml_free(ctx_w);
+    if (cuda_be) {
+        ggml_backend_free(cuda_be);
+    }
+    ggml_backend_free(vk_be);
+    ggml_backend_event_free(ev_after);
+    if (st != GGML_STATUS_SUCCESS) {
+        fprintf(stderr, "clean_exit compute failed: %d\n", (int) st);
+        return 3;
+    }
+    printf("SUBTEST_VK_CLEAN_EXIT_OK:%s\n", chosen_name.c_str());
+    std::fflush(stdout);
+    return 0;
+}
+
+static int run_vk_invalid_env_subtest() {
+    // Invoked after exec (single-threaded) so setenv is safe; verifies partial instance init
+    // leaves no live VkInstance with an uninitialized dispatcher for exit guards to destroy.
+#if !defined(_WIN32)
+    if (setenv("GGML_VK_PERF_LOGGER_FREQUENCY", "invalid", 1) != 0) {
+        fprintf(stderr, "setenv GGML_VK_PERF_LOGGER_FREQUENCY failed\n");
+        return 1;
+    }
+#endif
+    (void) ggml_backend_dev_count();
+    printf("SUBTEST_VK_INVALID_ENV_OK\n");
+    std::fflush(stdout);
+    return 0;
+}
+
+#if !defined(_WIN32)
+static bool run_vk_exit_subprocess(
+    const char * label,
+    const char * flag,
+    const char * arg,
+    const std::string & expected_marker,
+    std::string & err_out) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        err_out = std::string(label) + ": pipe failed";
+        return false;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        err_out = std::string(label) + ": fork failed";
+        return false;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDERR_FILENO);
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[1]);
+        execl(g_test_argv0, g_test_argv0, flag, arg, (char *) nullptr);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    std::string child_log;
+    char buf[512];
+    for (;;) {
+        const ssize_t n = read(pipefd[0], buf, sizeof(buf));
+        if (n > 0) {
+            child_log.append(buf, (size_t) n);
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    close(pipefd[0]);
+    int st = 0;
+    pid_t wr = -1;
+    do {
+        wr = waitpid(pid, &st, 0);
+    } while (wr < 0 && errno == EINTR);
+    if (wr != pid) {
+        err_out = std::string(label) + ": waitpid failed";
+        return false;
+    }
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        err_out = std::string(label) + " failed (signaled=" + std::to_string(WIFSIGNALED(st) ? 1 : 0) +
+                  " sig=" + std::to_string(WIFSIGNALED(st) ? WTERMSIG(st) : 0) +
+                  " exit=" + std::to_string(WIFEXITED(st) ? WEXITSTATUS(st) : -1) + "): " + child_log;
+        return false;
+    }
+    if (child_log.find(expected_marker) == std::string::npos) {
+        err_out = std::string(label) + " missing marker '" + expected_marker + "': " + child_log;
+        return false;
+    }
+    return true;
+}
+#endif
+
+static bool test_vk_clean_exit(const backend_run & br) {
+    if (!ftq_is_vulkan(br)) {
+        return true;
+    }
+#if !defined(_WIN32)
+    TEST_ASSERT(g_test_argv0 != nullptr, "g_test_argv0 unset");
+    std::string err;
+    const std::string expected = std::string("SUBTEST_VK_CLEAN_EXIT_OK:") + br.name;
+    TEST_ASSERT(run_vk_exit_subprocess(br.name, "--subtest-vk-clean-exit", br.name, expected, err),
+                "%s", err.c_str());
+    printf("  [PASS] %-8s CLEAN_EXIT (subprocess exited 0)\n", br.name);
+
+    static bool tested_invalid_env = false;
+    if (!tested_invalid_env) {
+        tested_invalid_env = true;
+        TEST_ASSERT(run_vk_exit_subprocess(
+                        "Vulkan invalid env", "--subtest-vk-invalid-env", nullptr,
+                        "SUBTEST_VK_INVALID_ENV_OK", err),
+                    "%s", err.c_str());
+        printf("  [PASS] %-8s INVALID_ENV_ROLLBACK (subprocess exited 0)\n", br.name);
+    }
+#endif
+    return true;
+}
+
 // LLAMA-03: Sub-allocation inside large single buffer (>128 MiB when VRAM allows)
 static bool test_vk_large_buffer_suballoc(const backend_run & br, const ftq_case & norot_c, const ftq_case & moe_c) {
     if (!ftq_is_vulkan(br)) {
@@ -4051,6 +4286,12 @@ int main(int argc, char ** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--subtest-vk-shape-mismatch-moe") == 0) {
         return run_vk_shape_mismatch_subtest(true);
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--subtest-vk-clean-exit") == 0) {
+        return run_vk_clean_exit_subtest(argc >= 3 ? argv[2] : nullptr);
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--subtest-vk-invalid-env") == 0) {
+        return run_vk_invalid_env_subtest();
+    }
 
     const char * fname = argc > 1 ? argv[1] : "test-ftq.gguf";
 
@@ -4423,6 +4664,7 @@ int main(int argc, char ** argv) {
             ggml_backend_t cpu_be = backends[0].backend;
             ok = ok && test_vk_async_cpy_reupload(br, cpu_be, cases[0], cases[6], cases[5]);
             ok = ok && test_vk_blob_shape_mismatch(br);
+            ok = ok && test_vk_clean_exit(br);
             ok = ok && test_vk_large_buffer_suballoc(br, cases[1], cases[5]);
             ok = ok && test_vk_row_tile_dense_and_moe(br, row_tile_8bpw_case, row_tile_5p5bpw_rotin_case);
             ok = ok && test_vk_unaligned_src1_prefill(br, pool);
