@@ -18498,6 +18498,26 @@ static bool ggml_vk_graph_replay(ggml_backend_vk_context * ctx, vk_cached_graph 
     return true;
 }
 
+#ifdef GGML_USE_FTQ
+static bool ggml_vk_cgraph_has_ftq(const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (!node) {
+            continue;
+        }
+        if (node->type == GGML_TYPE_FTQ) {
+            return true;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (node->src[j] && node->src[j]->type == GGML_TYPE_FTQ) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+#endif
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -18522,7 +18542,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     vk_cached_graph * cached = nullptr;
     bool vk_graph_replay = false;
     bool vk_graph_capture = false;
-    if (cgraph->n_nodes > 0 && ggml_vk_graph_reuse_enabled(ctx)) {
+    // FTQ records into command buffers using per-graph descriptor pools retired in
+    // ggml_vk_ftq_graph_cleanup() and internal cached weight/MoE buffers evicted on
+    // tensor re-upload without bumping device->buffer_destroy_count.
+    if (cgraph->n_nodes > 0 && ggml_vk_graph_reuse_enabled(ctx)
+#ifdef GGML_USE_FTQ
+        && !ggml_vk_cgraph_has_ftq(cgraph)
+#endif
+    ) {
         cached = ggml_vk_graph_get(ctx, cgraph->nodes[0]);
         if (ggml_vk_graph_update_required(ctx, cgraph, cached)) {
             // a different graph: drop the old capture and allow capturing again
