@@ -4008,6 +4008,36 @@ static bool test_ftq_dup_tensor_preserves_strides(const ftq_case & c_2d, const f
         ggml_free(ctx_alloc);
     }
 
+#if !defined(_WIN32)
+    // Regression: ggml_nbytes / ggml_dup_tensor must abort on FTQ byte-size multiplication overflow.
+    {
+        const pid_t pid = fork();
+        if (pid == 0) {
+            if (!std::freopen("/dev/null", "w", stderr)) {
+                _exit(2);
+            }
+            struct ggml_tensor bad{};
+            bad.type  = GGML_TYPE_FTQ;
+            bad.ne[0] = 128;
+            bad.ne[1] = 128;
+            bad.ne[2] = 2;
+            bad.ne[3] = 1;
+            bad.nb[2] = (SIZE_MAX / 2u) + 1u;
+            bad.nb[3] = bad.nb[2];
+            volatile size_t sink = ggml_nbytes(&bad);
+            (void) sink;
+            _exit(0);
+        }
+        if (pid > 0) {
+            int status = 0;
+            if (waitpid(pid, &status, 0) != pid || !WIFSIGNALED(status)) {
+                fprintf(stderr, "FAIL: ggml_nbytes did not abort on FTQ byte-size overflow (status=%d)\n", status);
+                ok = false;
+            }
+        }
+    }
+#endif
+
     ggml_free(ctx_dst);
     ggml_free(ctx_src);
     return ok;
