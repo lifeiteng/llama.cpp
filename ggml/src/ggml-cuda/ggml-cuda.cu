@@ -3728,7 +3728,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         if (op->src[i] && op->src[i]->type == GGML_TYPE_FTQ) {
 #ifdef GGML_USE_FTQ
 #ifndef GGML_CUDA_FTQ_MIN_CC
-#define GGML_CUDA_FTQ_MIN_CC 0
+#define GGML_CUDA_FTQ_MIN_CC 530
 #endif
             return i == 0 && ggml_cuda_info().devices[dev_ctx->device].cc >= GGML_CUDA_FTQ_MIN_CC && ggml_cuda_ftq_supports_op(op);
 #else

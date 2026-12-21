@@ -1343,7 +1343,12 @@ size_t ggml_nbytes(const struct ggml_tensor * tensor) {
 
     // FTQ: nb[2] is the byte size of one self-contained blob per 2D matrix
     if (tensor->type == GGML_TYPE_FTQ && tensor->nb[2] > 0) {
-        return tensor->nb[2]*(size_t)tensor->ne[2]*(size_t)tensor->ne[3];
+        const size_t ne2 = (size_t)tensor->ne[2];
+        const size_t ne3 = (size_t)tensor->ne[3];
+        GGML_ASSERT(tensor->nb[2] <= SIZE_MAX / ne2);
+        const size_t mat_bytes = tensor->nb[2] * ne2;
+        GGML_ASSERT(mat_bytes <= SIZE_MAX / ne3);
+        return mat_bytes * ne3;
     }
 
     size_t nbytes;
