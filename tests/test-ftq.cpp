@@ -3946,6 +3946,73 @@ static bool test_vk_prefill_modes_and_scratch(const backend_run & br, ftq::Threa
     return true;
 }
 
+static bool test_ftq_dup_tensor_preserves_strides(const ftq_case & c_2d, const ftq_case & c_3d) {
+    ggml_init_params ip = { ggml_tensor_overhead()*8, nullptr, true };
+    ggml_context * ctx_src = ggml_init(ip);
+    ggml_context * ctx_dst = ggml_init(ip);
+    const ftq_case * list[2] = { &c_2d, &c_3d };
+    bool ok = true;
+    for (int k = 0; k < 2; ++k) {
+        const ftq_case & c = *list[k];
+        ggml_tensor * src = ftq_new_tensor(ctx_src, c);
+        ggml_tensor * dup = ggml_dup_tensor(ctx_dst, src);
+        bool match = dup != nullptr && dup->type == GGML_TYPE_FTQ;
+        for (int d = 0; d < GGML_MAX_DIMS && match; ++d) {
+            match = match && (dup->ne[d] == src->ne[d]) && (dup->nb[d] == src->nb[d]);
+        }
+        match = match && (ggml_nbytes(dup) == ggml_nbytes(src)) && ggml_is_contiguous(dup);
+        if (!match) {
+            fprintf(stderr, "FAIL: ggml_dup_tensor lost FTQ strides for %s (dup nb=[%zu,%zu,%zu,%zu] vs src nb=[%zu,%zu,%zu,%zu])\n",
+                    c.name.c_str(),
+                    dup ? dup->nb[0] : 0, dup ? dup->nb[1] : 0, dup ? dup->nb[2] : 0, dup ? dup->nb[3] : 0,
+                    src->nb[0], src->nb[1], src->nb[2], src->nb[3]);
+            ok = false;
+        }
+    }
+
+    // Regression: when no_alloc == false, ggml_dup_tensor must allocate ggml_nbytes(src)
+    // bytes for FTQ tensors (not logical element count), even when blob > ne0*ne1*ne2*ne3.
+    {
+        ggml_tensor * src = ftq_new_tensor(ctx_src, c_2d);
+        const size_t logical = (size_t) ggml_nelements(src);
+        const size_t inflated_blob = logical + 1024;
+        src->nb[2] = inflated_blob;
+        src->nb[3] = inflated_blob * (size_t) src->ne[2];
+        const size_t expected_bytes = ggml_nbytes(src);
+
+        const size_t pool_size = expected_bytes + ggml_tensor_overhead() * 4 + 4096;
+        ggml_init_params ap = { pool_size, nullptr, false };
+        ggml_context * ctx_alloc = ggml_init(ap);
+        const size_t before = ggml_used_mem(ctx_alloc);
+        ggml_tensor * dup = ggml_dup_tensor(ctx_alloc, src);
+        const size_t after = ggml_used_mem(ctx_alloc);
+        ggml_tensor * neighbor = ggml_new_tensor_1d(ctx_alloc, GGML_TYPE_I32, 4);
+        if (neighbor && neighbor->data) {
+            const uint32_t magic[4] = { 0xDEADBEEFu, 0xCAFEBABEu, 0x12345678u, 0x9ABCDEF0u };
+            std::memcpy(neighbor->data, magic, sizeof(magic));
+            if (!dup || !dup->data || after - before < ggml_tensor_overhead() + expected_bytes) {
+                fprintf(stderr, "FAIL: ggml_dup_tensor under-allocated FTQ tensor (used=%zu < needed=%zu)\n",
+                        after - before, ggml_tensor_overhead() + expected_bytes);
+                ok = false;
+            } else {
+                std::memset(dup->data, 0x5A, expected_bytes);
+                if (std::memcmp(neighbor->data, magic, sizeof(magic)) != 0) {
+                    fprintf(stderr, "FAIL: ggml_dup_tensor FTQ write corrupted neighbor tensor\n");
+                    ok = false;
+                }
+            }
+        } else {
+            fprintf(stderr, "FAIL: failed to allocate neighbor tensor in ggml_dup_tensor test\n");
+            ok = false;
+        }
+        ggml_free(ctx_alloc);
+    }
+
+    ggml_free(ctx_dst);
+    ggml_free(ctx_src);
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     g_test_argv0 = argc > 0 ? argv[0] : nullptr;
     if (argc >= 2 && std::strcmp(argv[1], "--subtest-vk-shape-mismatch-dense") == 0) {
@@ -4363,6 +4430,10 @@ int main(int argc, char ** argv) {
 
     for (const backend_run & br : backends) {
         ggml_backend_free(br.backend);
+    }
+
+    if (ok) {
+        ok = ok && test_ftq_dup_tensor_preserves_strides(cases[0], cases[5]);
     }
 
     if (ok && backends.size() > 1 && n_gpu_mm != (int) backends.size() - 1) {

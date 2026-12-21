@@ -1904,6 +1904,16 @@ static struct ggml_tensor * ggml_new_tensor_impl(
 
     if (view_src == NULL && !ctx->no_alloc) {
         // allocate tensor data in the context's memory pool
+        if (type == GGML_TYPE_FTQ && nb != NULL) {
+            struct ggml_tensor tmp = { .type = type, .ne = { 1, 1, 1, 1 }, .nb = { 0, 0, 0, 0 } };
+            for (int i = 0; i < n_dims; i++) {
+                tmp.ne[i] = ne[i];
+            }
+            for (int i = 0; i < GGML_MAX_DIMS; i++) {
+                tmp.nb[i] = nb[i];
+            }
+            data_size = ggml_nbytes(&tmp);
+        }
         obj_alloc_size = data_size;
     }
 
@@ -2012,6 +2022,11 @@ void * ggml_new_buffer(struct ggml_context * ctx, size_t nbytes) {
 }
 
 struct ggml_tensor * ggml_dup_tensor(struct ggml_context * ctx, const struct ggml_tensor * src) {
+    if (src->type == GGML_TYPE_FTQ) {
+        // Preserve FTQ blob strides (nb[1] = 0, nb[2] = blob bytes, nb[3] = nb[2] * ne[2])
+        // and allocate exact ggml_nbytes(src) when no_alloc == false.
+        return ggml_new_tensor_impl(ctx, src->type, GGML_MAX_DIMS, src->ne, src->nb, NULL, 0);
+    }
     return ggml_new_tensor(ctx, src->type, GGML_MAX_DIMS, src->ne);
 }
 
