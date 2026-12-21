@@ -406,6 +406,9 @@ static void sync_ctx_for_host_read(ggml_backend_vk_context * ctx, vk_context * s
     if (!ctx) {
         return;
     }
+    if (ctx->active_capture_graph != nullptr) {
+        ctx->active_capture_graph->disabled = true;
+    }
     const bool has_pending =
         !ctx->compute_ctx.expired() ||
         !ctx->transfer_ctx.expired() ||
@@ -709,6 +712,9 @@ static ftq_vk_encoder * begin_ftq_encoder(
     FtqVkContextState * cs,
     size_t min_scratch_bytes,
     ftq_ctx ** out_fctx = nullptr) {
+    if (ctx->active_capture_graph != nullptr) {
+        ctx->active_capture_graph->disabled = true;
+    }
     ftq_ctx * fctx = get_or_create_vk_ftq_ctx(ctx->device);
     if (out_fctx) {
         *out_fctx = fctx;
