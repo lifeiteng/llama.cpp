@@ -27,6 +27,21 @@
 
 namespace {
 
+static bool test_host_fallback() {
+#ifdef GGML_FTQ_TEST_HOST
+    return std::getenv("GGML_VK_FTQ_TEST_HOST") != nullptr;
+#else
+    return false;
+#endif
+}
+
+static void read_host_weight(vk_buffer & buf, size_t offset, void * dst, size_t size) {
+    if (test_host_fallback()) {
+        GGML_LOG_INFO("FTQ host weight read\n");
+    }
+    ggml_vk_buffer_read(buf, offset, dst, size);
+}
+
 static void ftq_vk_check(ftq_status st, const char * what) {
     if (st != FTQ_OK) {
         GGML_ABORT("%s failed: %s", what, ftq_strerror(st));
@@ -198,7 +213,15 @@ struct MoeEntry {
     ftq_format fmt{};
 };
 
+struct HostWeight {
+    std::once_flag once;
+    std::vector<uint8_t> blob;
+    ftq_format fmt{};
+    std::shared_ptr<ftq_weight> weight;
+};
+
 struct FtqVkDeviceState {
+    std::unordered_map<TensorKey, std::shared_ptr<HostWeight>, TensorKeyHash> host_weights;
     std::mutex mtx;
     ftq_ctx * ftq_ctx_handle = nullptr;
     std::unordered_map<TensorKey, TensorEntry, TensorKeyHash> tensors;
@@ -338,6 +361,13 @@ static void record_header_bytes_locked(
 static void evict_range_locked(FtqVkDeviceState * ds, VkBuffer buf, size_t off, size_t size) {
     if (size == 0 || buf == VK_NULL_HANDLE) {
         return;
+    }
+    for (auto it = ds->host_weights.begin(); it != ds->host_weights.end(); ) {
+        if (it->first.buf == buf && ranges_overlap(it->first.offs, it->first.size, off, size)) {
+            it = ds->host_weights.erase(it);
+        } else {
+            ++it;
+        }
     }
     for (auto it = ds->tensors.begin(); it != ds->tensors.end(); ) {
         if (it->first.buf == buf && ranges_overlap(it->first.offs, it->second.span, off, size)) {
@@ -537,6 +567,54 @@ static ftq_blob_layout parse_and_validate_hdr64(
             ctx_label, slot_idx, lay.fmt.cols, lay.fmt.rows, expected_cols, expected_rows);
     }
     return lay;
+}
+
+// Never hold the device lock across a synchronous transfer. Eviction removes
+// the slot immediately, while active calls keep both the weight and its backing.
+static std::shared_ptr<HostWeight> get_host_weight(
+        FtqVkDeviceState * ds, vk_buffer & buf, size_t off, size_t bytes,
+        int64_t cols, int64_t rows, bool cache) {
+    GGML_ASSERT(off <= buf->size && bytes <= buf->size - off);
+    std::shared_ptr<HostWeight> host;
+    if (cache) {
+        std::lock_guard<std::mutex> lock(ds->mtx);
+        auto & slot = ds->host_weights[{static_cast<VkBuffer>(buf->buffer), off, bytes}];
+        if (!slot) {
+            slot = std::make_shared<HostWeight>();
+        }
+        host = slot;
+    } else {
+        host = std::make_shared<HostWeight>();
+    }
+    std::call_once(host->once, [&] {
+        host->blob.resize(bytes);
+        auto * base = host->blob.data();
+        read_host_weight(buf, off, base, bytes);
+        const auto lay = parse_and_validate_hdr64(base, bytes, cols, rows, "FTQ host fallback", 0);
+        host->fmt = lay.fmt;
+        auto section = [&](uint64_t offset, uint64_t size) {
+            return size ? ftq_buf_ptr(base + offset, size) : ftq_buf_null();
+        };
+        ftq_sections parts;
+        ftq_sections_init(&parts);
+        parts.payload    = section(lay.payload_offset, lay.payload_bytes);
+        parts.scales     = section(lay.scales_offset, lay.scales_bytes);
+        parts.lut        = section(lay.lut_offset, lay.lut_bytes);
+        parts.signs_in   = section(lay.signs_in_offset, lay.signs_in_bytes);
+        parts.signs_out  = section(lay.signs_out_offset, lay.signs_out_bytes);
+        parts.row_meta   = section(lay.row_meta_offset, lay.row_meta_bytes);
+
+        ftq_weight_bind_desc desc;
+        ftq_weight_bind_desc_init(&desc);
+        desc.flags = FTQ_BIND_FROM_SECTIONS;
+        desc.fmt = &host->fmt;
+        desc.sections = &parts;
+        ftq_weight * raw = nullptr;
+        ftq_vk_check(ftq_weight_bind(get_host_cpu_ctx(), &desc, &raw), "ftq_weight_bind(host)");
+        host->weight.reset(raw, ftq_weight_destroy);
+    });
+    GGML_ASSERT(host->fmt.cols == cols && host->fmt.rows == rows);
+    return host;
 }
 
 static std::shared_ptr<ftq_weight> get_ftq_weight(
@@ -1063,7 +1141,7 @@ void ggml_vk_ftq_get_rows(
         }
     }
 
-    bool needs_f32_decode_fallback = any_rot_out;
+    bool needs_f32_decode_fallback = any_rot_out || test_host_fallback();
     if (!needs_f32_decode_fallback) {
         ftq_ctx * fctx = nullptr;
         ftq_vk_encoder * enc = begin_ftq_encoder(ctx, subctx, cs, 0u, &fctx);
@@ -1108,7 +1186,7 @@ void ggml_vk_ftq_get_rows(
         ftq_ctx * fctx = get_or_create_vk_ftq_ctx(ctx->device);
         size_t dec_ws = 0;
         size_t max_ws_bytes = 0;
-        bool decode_ok = true;
+        bool decode_ok = !test_host_fallback();
         for (const auto & wt : slice_wts) {
             ftq_decode_op dop{};
             ftq_decode_op_init(&dop);
@@ -1258,46 +1336,13 @@ void ggml_vk_ftq_get_rows(
             sync_ctx_for_host_read(ctx, &subctx);
             ftq_ctx * cpu_ctx = get_host_cpu_ctx();
             const ftq_cmd cpu_cmd = ftq_cmd_cpu(nullptr, nullptr, 0u, ftq_buf_null());
-            std::vector<uint8_t> blob_host(blob_bytes);
             std::vector<int32_t> ids_host(ne10);
             std::vector<float> out_host(static_cast<size_t>(ne10) * static_cast<size_t>(K));
             for (int64_t i03 = 0; i03 < ne03; ++i03) {
                 for (int64_t i02 = 0; i02 < ne02; ++i02) {
                     const size_t slice_off0 = off0 + static_cast<size_t>(i02) * src0->nb[2] + static_cast<size_t>(i03) * src0->nb[3];
-                    ggml_vk_buffer_read(buf0, slice_off0, blob_host.data(), blob_bytes);
-                    ftq_blob_layout lay{};
-                    ftq_vk_check(ftq_blob_parse_header_bounded(blob_host.data(), blob_bytes, &lay), "ftq_blob_parse_header_bounded(get_rows_host)");
-                    ftq_section_spans sp{};
-                    sp.payload       = blob_host.data() + lay.payload_offset;
-                    sp.payload_bytes = lay.payload_bytes;
-                    sp.scales        = blob_host.data() + lay.scales_offset;
-                    sp.scales_bytes  = lay.scales_bytes;
-                    if (lay.lut_bytes) {
-                        sp.lut       = blob_host.data() + lay.lut_offset;
-                        sp.lut_bytes = lay.lut_bytes;
-                    }
-                    if (lay.signs_in_bytes) {
-                        sp.signs_in       = blob_host.data() + lay.signs_in_offset;
-                        sp.signs_in_bytes = lay.signs_in_bytes;
-                    }
-                    if (lay.signs_out_bytes) {
-                        sp.signs_out       = blob_host.data() + lay.signs_out_offset;
-                        sp.signs_out_bytes = lay.signs_out_bytes;
-                    }
-                    if (lay.row_meta_bytes) {
-                        sp.row_meta       = blob_host.data() + lay.row_meta_offset;
-                        sp.row_meta_bytes = lay.row_meta_bytes;
-                    }
-                    ftq_tensor ft{};
-                    ftq_vk_check(ftq_tensor_from_sections(&lay.fmt, &sp, &ft), "ftq_tensor_from_sections(get_rows_host)");
-
-                    ftq_weight_bind_desc bdesc{};
-                    ftq_weight_bind_desc_init(&bdesc);
-                    bdesc.flags       = FTQ_BIND_FROM_HOST_TENSOR;
-                    bdesc.host_tensor = &ft;
-                    ftq_weight * host_w = nullptr;
-                    ftq_vk_check(ftq_weight_bind(cpu_ctx, &bdesc, &host_w), "ftq_weight_bind(get_rows_host)");
-                    std::unique_ptr<ftq_weight, decltype(&ftq_weight_destroy)> host_w_guard(host_w, ftq_weight_destroy);
+                    const auto host = get_host_weight(get_device_state(ctx->device.get(), true), buf0, slice_off0, blob_bytes, K, N, cache);
+                    const ftq_weight * host_w = host->weight.get();
 
                     for (int64_t i12 = i03 * r3; i12 < std::min(ne12, (i03 + 1) * r3); ++i12) {
                         for (int64_t i11 = i02 * r2; i11 < std::min(ne11, (i02 + 1) * r2); ++i11) {
@@ -1675,7 +1720,7 @@ void ggml_vk_ftq_mul_mat_id(
                 (n_tokens <= 8u || (has_native_f32_mmi && top_k <= 65536u && n_tokens <= 65536u));
         }
 
-        if (!gpu_f32_ok) {
+        if (!gpu_f32_ok || test_host_fallback()) {
             sync_ctx_for_host_read(ctx, &subctx);
             ftq_ctx * cpu_ctx = get_host_cpu_ctx();
             const ftq_cmd cpu_cmd = ftq_cmd_cpu(nullptr, nullptr, 0u, ftq_buf_null());
@@ -1710,7 +1755,6 @@ void ggml_vk_ftq_mul_mat_id(
             }
 
             std::vector<float> y_host(static_cast<size_t>(n_tokens) * top_k * static_cast<size_t>(N), 0.0f);
-            std::vector<uint8_t> blob_host(blob_stride);
             std::vector<float> w_blk;
 
             for (uint32_t e = 0; e < n_slots; ++e) {
@@ -1719,42 +1763,10 @@ void ggml_vk_ftq_mul_mat_id(
                     continue;
                 }
                 const size_t slice_off0 = off0 + static_cast<size_t>(e) * blob_stride;
-                ggml_vk_buffer_read(buf0, slice_off0, blob_host.data(), blob_stride);
-                const ftq_blob_layout lay = parse_and_validate_hdr64(
-                    blob_host.data(), blob_stride, K, N, "FTQ MoE host_fallback", e);
-                ftq_section_spans sp{};
-                sp.payload       = blob_host.data() + lay.payload_offset;
-                sp.payload_bytes = lay.payload_bytes;
-                sp.scales        = blob_host.data() + lay.scales_offset;
-                sp.scales_bytes  = lay.scales_bytes;
-                if (lay.lut_bytes) {
-                    sp.lut       = blob_host.data() + lay.lut_offset;
-                    sp.lut_bytes = lay.lut_bytes;
-                }
-                if (lay.signs_in_bytes) {
-                    sp.signs_in       = blob_host.data() + lay.signs_in_offset;
-                    sp.signs_in_bytes = lay.signs_in_bytes;
-                }
-                if (lay.signs_out_bytes) {
-                    sp.signs_out       = blob_host.data() + lay.signs_out_offset;
-                    sp.signs_out_bytes = lay.signs_out_bytes;
-                }
-                if (lay.row_meta_bytes) {
-                    sp.row_meta       = blob_host.data() + lay.row_meta_offset;
-                    sp.row_meta_bytes = lay.row_meta_bytes;
-                }
-                ftq_tensor ft{};
-                ftq_vk_check(ftq_tensor_from_sections(&lay.fmt, &sp, &ft), "ftq_tensor_from_sections(moe_host_fallback)");
+                const auto host = get_host_weight(ds, buf0, slice_off0, blob_stride, K, N, cache);
+                const ftq_weight * host_w = host->weight.get();
 
-                ftq_weight_bind_desc bdesc{};
-                ftq_weight_bind_desc_init(&bdesc);
-                bdesc.flags       = FTQ_BIND_FROM_HOST_TENSOR;
-                bdesc.host_tensor = &ft;
-                ftq_weight * host_w = nullptr;
-                ftq_vk_check(ftq_weight_bind(cpu_ctx, &bdesc, &host_w), "ftq_weight_bind(moe_host_fallback)");
-                std::unique_ptr<ftq_weight, decltype(&ftq_weight_destroy)> host_w_guard(host_w, ftq_weight_destroy);
-
-                if ((lay.fmt.flags & FTQ_FLAG_ROT_OUT_128) == 0u) {
+                if ((host->fmt.flags & FTQ_FLAG_ROT_OUT_128) == 0u) {
                     w_blk.resize(static_cast<size_t>(64) * static_cast<size_t>(K));
                     for (uint32_t r0 = 0; r0 < static_cast<uint32_t>(N); r0 += 64u) {
                         const uint32_t rc = std::min<uint32_t>(64u, static_cast<uint32_t>(N) - r0);
@@ -2059,6 +2071,7 @@ void ggml_vk_ftq_device_cleanup(vk_device_struct * device) {
         ds = std::move(it->second);
         map.erase(it);
     }
+    ds->host_weights.clear();
     ds->tensors.clear();
     ds->moe_tables.clear();
     ds->headers.clear();
@@ -2171,6 +2184,13 @@ void ggml_vk_ftq_on_buffer_destroy(const vk_device_struct * device, VkBuffer buf
     }
     if (FtqVkDeviceState * ds = get_device_state(device, false)) {
         std::lock_guard<std::mutex> lock(ds->mtx);
+        for (auto it = ds->host_weights.begin(); it != ds->host_weights.end(); ) {
+            if (it->first.buf == buf) {
+                it = ds->host_weights.erase(it);
+            } else {
+                ++it;
+            }
+        }
         for (auto it = ds->tensors.begin(); it != ds->tensors.end(); ) {
             if (it->first.buf == buf) {
                 ds->retired_garbage.push_back(it->second.handle);

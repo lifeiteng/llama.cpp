@@ -4349,6 +4349,35 @@ static bool test_ftq_dup_tensor_preserves_strides(const ftq_case & c_2d, const f
     return ok;
 }
 
+// Force both host paths on small buffers, independent of the device SSBO limit.
+static bool test_vk_host_reuse(const backend_run & br) {
+    ftq_case c;
+    c.name = "host_cache";
+    c.K = c.N = 128;
+    c.n_exp = 2;
+    c.rate_q3 = 32;
+    c.flags = FTQ_FLAG_ROW_TILE;
+    TEST_ASSERT(ftq_case_fill_synthetic(c, 47), "host test weights");
+    ScopedEnvVar env("GGML_VK_FTQ_TEST_HOST", "1");
+    ggml_log_callback prev;
+    void * user;
+    ggml_log_get(&prev, &user);
+    int reads = 0;
+    ggml_log_set([](ggml_log_level, const char * text, void * data) {
+        if (std::strstr(text, "FTQ host weight read")) {
+            ++*static_cast<int *>(data);
+        }
+    }, &reads);
+    const bool rows = test_get_rows(br, c);
+    const int row_reads = reads;
+    const bool moe = test_mul_mat_id(br, c, 4, 2, false);
+    ggml_log_set(prev, user);
+    TEST_ASSERT(rows && moe, "host fallback correctness");
+    TEST_ASSERT(row_reads == 2 && reads - row_reads == 2,
+                "expected one download per slice, got GET_ROWS=%d MoE=%d", row_reads, reads - row_reads);
+    return true;
+}
+
 int main(int argc, char ** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--subtest-cpu-reuse") == 0) {
         ggml_backend_t cpu = ggml_backend_cpu_init();
@@ -4356,6 +4385,19 @@ int main(int argc, char ** argv) {
         const bool ok = test_cpu_ftq_reuse({ cpu, "CPU", true, 0 });
         ggml_backend_free(cpu);
         return ok ? 0 : 1;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--subtest-host-cache") == 0) {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            auto dev = ggml_backend_dev_get(i);
+            if (std::strstr(ggml_backend_dev_name(dev), "Vulkan")) {
+                auto be = ggml_backend_dev_init(dev, nullptr);
+                if (!be) { return 1; }
+                const bool ok = test_vk_host_reuse({be, ggml_backend_name(be), false});
+                ggml_backend_free(be);
+                return ok ? 0 : 1;
+            }
+        }
+        return 77;
     }
     g_test_argv0 = argc > 0 ? argv[0] : nullptr;
     if (argc >= 2 && std::strcmp(argv[1], "--subtest-vk-shape-mismatch-dense") == 0) {
@@ -4743,6 +4785,7 @@ int main(int argc, char ** argv) {
 
         if (ftq_is_vulkan(br)) {
             ggml_backend_t cpu_be = backends[0].backend;
+            ok = ok && test_vk_host_reuse(br);
             ok = ok && test_vk_async_cpy_reupload(br, cpu_be, cases[0], cases[6], cases[5]);
             ok = ok && test_vk_blob_shape_mismatch(br);
             ok = ok && test_vk_clean_exit(br);
