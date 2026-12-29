@@ -1129,9 +1129,10 @@ void ggml_vk_ftq_get_rows(
                 decode_ok = false;
                 break;
             }
-            max_ws_bytes = std::max(max_ws_bytes, req.scratch_bytes);
+            GGML_ASSERT(req.scratch_bytes <= SIZE_MAX - req.scratch_align);
+            max_ws_bytes = std::max(max_ws_bytes, static_cast<size_t>(req.scratch_bytes));
             if (req.scratch_bytes > 0) {
-                dec_ws = std::max(dec_ws, req.scratch_bytes + req.scratch_align);
+                dec_ws = std::max(dec_ws, static_cast<size_t>(req.scratch_bytes + req.scratch_align));
             }
         }
 
@@ -1424,9 +1425,10 @@ void ggml_vk_ftq_mul_mat(
                 use_dequant = false;
                 break;
             }
-            max_ws_bytes = std::max(max_ws_bytes, req.scratch_bytes);
+            GGML_ASSERT(req.scratch_bytes <= SIZE_MAX - req.scratch_align);
+            max_ws_bytes = std::max(max_ws_bytes, static_cast<size_t>(req.scratch_bytes));
             if (req.scratch_bytes > 0) {
-                dec_ws = std::max(dec_ws, req.scratch_bytes + req.scratch_align);
+                dec_ws = std::max(dec_ws, static_cast<size_t>(req.scratch_bytes + req.scratch_align));
             }
         }
         if (max_ws_bytes > max_ssbo_aligned) {
