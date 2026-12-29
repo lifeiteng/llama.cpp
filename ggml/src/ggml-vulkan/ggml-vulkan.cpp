@@ -18151,6 +18151,7 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
     auto base_off = vk_tensor_offset(tensor) + tensor->view_offs;
     auto dst_offset = base_off + offset;
 #ifdef GGML_USE_FTQ
+    ggml_vk_ftq_pending_write(ctx, static_cast<VkBuffer>(buf->buffer), tensor);
     ggml_vk_ftq_on_set_tensor_2d(ctx->device.get(), static_cast<VkBuffer>(buf->buffer), dst_offset, tensor, base_off, data, size, n_copies, stride_tensor, stride_data);
 #endif
 
@@ -18283,6 +18284,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
                                    src_buf_ctx->dev_buffer, src_off,
                                    nbytes);
 #ifdef GGML_USE_FTQ
+        ggml_vk_ftq_pending_write(ctx, static_cast<VkBuffer>(dst_buf->buffer), dst);
         ggml_vk_ftq_on_buffer_copy(dst_buf->device.get(), static_cast<VkBuffer>(dst_buf->buffer), dst_off,
                                    static_cast<VkBuffer>(src_buf_ctx->dev_buffer->buffer), src_off, nbytes);
 #endif
@@ -18335,6 +18337,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
         const bool ret = ggml_vk_buffer_write_async(cpy_ctx, dst_buf, dst_off, src->data, nbytes);
 #ifdef GGML_USE_FTQ
         if (ret) {
+            ggml_vk_ftq_pending_write(ctx, static_cast<VkBuffer>(dst_buf->buffer), dst);
             ggml_vk_ftq_on_set_tensor(dst_buf->device.get(), static_cast<VkBuffer>(dst_buf->buffer),
                                       dst_off, dst, dst_off, src->data, nbytes);
         }
@@ -18414,6 +18417,9 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         }
         ctx->compute_ctx.reset();
     }
+#ifdef GGML_USE_FTQ
+    ggml_vk_ftq_writes_complete(ctx);
+#endif
 }
 
 static void ggml_backend_vk_synchronize(ggml_backend_t backend) {

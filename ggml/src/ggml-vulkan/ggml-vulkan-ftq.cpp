@@ -1,4 +1,5 @@
 #include "ggml-vulkan-ftq.h"
+#include <unordered_set>
 
 #ifdef GGML_USE_FTQ
 
@@ -214,6 +215,7 @@ struct MoeEntry {
 };
 
 struct HostWeight {
+    uint64_t last_use = 0;
     std::once_flag once;
     std::vector<uint8_t> blob;
     ftq_format fmt{};
@@ -221,6 +223,9 @@ struct HostWeight {
 };
 
 struct FtqVkDeviceState {
+    size_t host_bytes = 0;
+    uint64_t host_clock = 0;
+    std::unordered_map<ggml_backend_vk_context *, std::unordered_set<VkBuffer>> pending;
     std::unordered_map<TensorKey, std::shared_ptr<HostWeight>, TensorKeyHash> host_weights;
     std::mutex mtx;
     ftq_ctx * ftq_ctx_handle = nullptr;
@@ -364,6 +369,7 @@ static void evict_range_locked(FtqVkDeviceState * ds, VkBuffer buf, size_t off, 
     }
     for (auto it = ds->host_weights.begin(); it != ds->host_weights.end(); ) {
         if (it->first.buf == buf && ranges_overlap(it->first.offs, it->first.size, off, size)) {
+            ds->host_bytes -= it->first.size;
             it = ds->host_weights.erase(it);
         } else {
             ++it;
@@ -429,7 +435,9 @@ static bool resolve_tensor_buf(
 
 static bool cacheable_weight(const ggml_tensor * src0) {
     const ggml_tensor * w = src0->view_src ? src0->view_src : src0;
-    return w->buffer != nullptr && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+    // CPU writes to UMA host buffers bypass the Vulkan invalidation hooks.
+    return w->buffer && ggml_backend_buffer_is_vk(w->buffer) &&
+           ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
 }
 
 static void sync_ctx_for_host_read(ggml_backend_vk_context * ctx, vk_context * subctx) {
@@ -576,14 +584,35 @@ static std::shared_ptr<HostWeight> get_host_weight(
         int64_t cols, int64_t rows, bool cache) {
     GGML_ASSERT(off <= buf->size && bytes <= buf->size - off);
     std::shared_ptr<HostWeight> host;
-    if (cache) {
+    size_t budget = 512u << 20;
+#ifdef GGML_FTQ_TEST_HOST
+    const char * mode = std::getenv("GGML_VK_FTQ_TEST_HOST");
+    if (mode && std::strcmp(mode, "tiny") == 0) {
+        budget = bytes;
+    }
+#endif
+    if (cache && bytes <= budget) {
         std::lock_guard<std::mutex> lock(ds->mtx);
-        auto & slot = ds->host_weights[{static_cast<VkBuffer>(buf->buffer), off, bytes}];
-        if (!slot) {
-            slot = std::make_shared<HostWeight>();
+        const TensorKey key{static_cast<VkBuffer>(buf->buffer), off, bytes};
+        const bool pending = std::any_of(ds->pending.begin(), ds->pending.end(),
+                [&](const auto & item) { return item.second.count(key.buf) != 0; });
+        if (!pending) {
+            auto & slot = ds->host_weights[key];
+            if (!slot) {
+                slot = std::make_shared<HostWeight>();
+                ds->host_bytes += bytes;
+            }
+            host = slot;
+            host->last_use = ++ds->host_clock;
+            while (ds->host_bytes > budget) {
+                auto victim = std::min_element(ds->host_weights.begin(), ds->host_weights.end(),
+                        [](const auto & a, const auto & b) { return a.second->last_use < b.second->last_use; });
+                ds->host_bytes -= victim->first.size;
+                ds->host_weights.erase(victim);
+            }
         }
-        host = slot;
-    } else {
+    }
+    if (!host) {
         host = std::make_shared<HostWeight>();
     }
     std::call_once(host->once, [&] {
@@ -2008,6 +2037,23 @@ void ggml_vk_ftq_mul_mat_id(
     }
 }
 
+// Another context may read the old bytes between command recording and submission.
+// Keep those reads transient until all writers to the buffer have synchronized.
+void ggml_vk_ftq_pending_write(ggml_backend_vk_context * ctx, VkBuffer buf, const ggml_tensor * dst) {
+    if (cacheable_weight(dst)) {
+        auto * ds = get_device_state(ctx->device.get(), true);
+        std::lock_guard<std::mutex> lock(ds->mtx);
+        ds->pending[ctx].insert(buf);
+    }
+}
+
+void ggml_vk_ftq_writes_complete(ggml_backend_vk_context * ctx) {
+    if (auto * ds = get_device_state(ctx->device.get(), false)) {
+        std::lock_guard<std::mutex> lock(ds->mtx);
+        ds->pending.erase(ctx);
+    }
+}
+
 void ggml_vk_ftq_graph_cleanup(ggml_backend_vk_context * ctx) {
     if (!ctx) {
         return;
@@ -2031,6 +2077,7 @@ void ggml_vk_ftq_context_cleanup(ggml_backend_vk_context * ctx) {
     if (!ctx) {
         return;
     }
+    ggml_vk_ftq_writes_complete(ctx);
     std::unique_ptr<FtqVkContextState> cs;
     {
         std::lock_guard<std::mutex> lock(states_mtx());
@@ -2072,6 +2119,7 @@ void ggml_vk_ftq_device_cleanup(vk_device_struct * device) {
         map.erase(it);
     }
     ds->host_weights.clear();
+    ds->host_bytes = 0;
     ds->tensors.clear();
     ds->moe_tables.clear();
     ds->headers.clear();
@@ -2186,6 +2234,7 @@ void ggml_vk_ftq_on_buffer_destroy(const vk_device_struct * device, VkBuffer buf
         std::lock_guard<std::mutex> lock(ds->mtx);
         for (auto it = ds->host_weights.begin(); it != ds->host_weights.end(); ) {
             if (it->first.buf == buf) {
+                ds->host_bytes -= it->first.size;
                 it = ds->host_weights.erase(it);
             } else {
                 ++it;

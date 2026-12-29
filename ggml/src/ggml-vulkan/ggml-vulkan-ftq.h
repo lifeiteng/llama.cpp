@@ -4,6 +4,9 @@
 
 #ifdef GGML_USE_FTQ
 
+void ggml_vk_ftq_pending_write(ggml_backend_vk_context * ctx, VkBuffer buf, const ggml_tensor * dst);
+void ggml_vk_ftq_writes_complete(ggml_backend_vk_context * ctx);
+
 using ggml_vk_ftq_f16_matmul_fn = void (*)(
     ggml_backend_vk_context * ctx,
     vk_context & subctx,

@@ -4349,6 +4349,61 @@ static bool test_ftq_dup_tensor_preserves_strides(const ftq_case & c_2d, const f
     return ok;
 }
 
+#ifdef GGML_FTQ_TEST_HOST
+static bool test_vk_host_update(const backend_run & br, bool pinned) {
+    ftq_case a;
+    a.K = a.N = 128;
+    a.rate_q3 = 32;
+    a.flags = FTQ_FLAG_ROW_TILE;
+    ftq_case b = a;
+    TEST_ASSERT(ftq_case_fill_synthetic(a, 3) && ftq_case_fill_synthetic(b, 77), "host update data");
+    auto dev = ggml_backend_get_device(br.backend);
+    ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+    auto cw = ggml_init(ip);
+    auto ctx = ggml_init(ip);
+    auto w = ftq_new_tensor(cw, a);
+    auto src = ftq_new_tensor(cw, b);
+    auto buft = pinned ? ggml_backend_dev_host_buffer_type(dev) : ggml_backend_get_default_buffer_type(br.backend);
+    auto bw = ggml_backend_alloc_ctx_tensors_from_buft(cw, buft);
+    TEST_ASSERT(bw, "host update weights");
+    ggml_backend_buffer_set_usage(bw, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(w, a.data.data(), 0, a.data.size());
+    ggml_backend_tensor_set(src, b.data.data(), 0, b.data.size());
+    auto ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    auto out = ggml_get_rows(ctx, w, ids);
+    auto gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    auto buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+    int32_t id = 2;
+    ggml_backend_tensor_set(ids, &id, 0, sizeof(id));
+    auto run = [&](std::vector<float> & row) {
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "host update compute");
+        ggml_backend_tensor_get(out, row.data(), 0, row.size() * sizeof(float));
+        return true;
+    };
+    std::vector<float> before(a.K), after(a.K), expected(a.K);
+    TEST_ASSERT(run(before), "warm");
+    if (pinned) {
+        ggml_backend_tensor_set(w, b.data.data(), 0, b.data.size());
+    } else {
+        auto writer = ggml_backend_dev_init(dev, nullptr);
+        TEST_ASSERT(writer, "second Vulkan context");
+        ggml_backend_tensor_copy_async(writer, writer, src, w);
+        TEST_ASSERT(run(after), "read before submission");
+        ggml_backend_synchronize(writer);
+        ggml_backend_free(writer);
+    }
+    TEST_ASSERT(run(after), "read after update");
+    ggml_backend_tensor_set(w, b.data.data(), 0, b.data.size());
+    TEST_ASSERT(run(expected), "reference");
+    ggml_backend_buffer_free(buf);
+    ggml_backend_buffer_free(bw);
+    ggml_free(ctx);
+    ggml_free(cw);
+    TEST_ASSERT(before != after && after == expected, "stale host weight (pinned=%d)", int(pinned));
+    return true;
+}
+
 // Force both host paths on small buffers, independent of the device SSBO limit.
 static bool test_vk_host_reuse(const backend_run & br) {
     ftq_case c;
@@ -4371,12 +4426,24 @@ static bool test_vk_host_reuse(const backend_run & br) {
     const bool rows = test_get_rows(br, c);
     const int row_reads = reads;
     const bool moe = test_mul_mat_id(br, c, 4, 2, false);
+    const int moe_reads = reads - row_reads;
+    reads = 0;
+    bool limited;
+    {
+        ScopedEnvVar tiny("GGML_VK_FTQ_TEST_HOST", "tiny");
+        limited = test_get_rows(br, c);
+    }
     ggml_log_set(prev, user);
-    TEST_ASSERT(rows && moe, "host fallback correctness");
-    TEST_ASSERT(row_reads == 2 && reads - row_reads == 2,
-                "expected one download per slice, got GET_ROWS=%d MoE=%d", row_reads, reads - row_reads);
+    TEST_ASSERT(limited && reads == 4, "host cache byte limit ignored, reads=%d", reads);
+    const bool fresh = test_vk_host_update(br, false);
+    const bool pinned = !std::getenv("GGML_TEST_VK_UMA") || test_vk_host_update(br, true);
+    TEST_ASSERT(rows && moe && fresh && pinned, "host fallback correctness");
+    TEST_ASSERT(row_reads == 2 && moe_reads == 2,
+                "expected one download per slice, got GET_ROWS=%d MoE=%d", row_reads, moe_reads);
     return true;
 }
+
+#endif
 
 int main(int argc, char ** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--subtest-cpu-reuse") == 0) {
@@ -4386,6 +4453,7 @@ int main(int argc, char ** argv) {
         ggml_backend_free(cpu);
         return ok ? 0 : 1;
     }
+#ifdef GGML_FTQ_TEST_HOST
     if (argc == 2 && std::strcmp(argv[1], "--subtest-host-cache") == 0) {
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             auto dev = ggml_backend_dev_get(i);
@@ -4399,6 +4467,7 @@ int main(int argc, char ** argv) {
         }
         return 77;
     }
+#endif
     g_test_argv0 = argc > 0 ? argv[0] : nullptr;
     if (argc >= 2 && std::strcmp(argv[1], "--subtest-vk-shape-mismatch-dense") == 0) {
         return run_vk_shape_mismatch_subtest(false);
@@ -4785,7 +4854,9 @@ int main(int argc, char ** argv) {
 
         if (ftq_is_vulkan(br)) {
             ggml_backend_t cpu_be = backends[0].backend;
+#ifdef GGML_FTQ_TEST_HOST
             ok = ok && test_vk_host_reuse(br);
+#endif
             ok = ok && test_vk_async_cpy_reupload(br, cpu_be, cases[0], cases[6], cases[5]);
             ok = ok && test_vk_blob_shape_mismatch(br);
             ok = ok && test_vk_clean_exit(br);
