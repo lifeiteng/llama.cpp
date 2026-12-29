@@ -2120,6 +2120,7 @@ void ggml_vk_ftq_device_cleanup(vk_device_struct * device) {
         ds = std::move(it->second);
         map.erase(it);
     }
+    ds->pending.clear();
     ds->host_weights.clear();
     ds->host_bytes = 0;
     ds->tensors.clear();
@@ -2234,6 +2235,21 @@ void ggml_vk_ftq_on_buffer_destroy(const vk_device_struct * device, VkBuffer buf
     }
     if (FtqVkDeviceState * ds = get_device_state(device, false)) {
         std::lock_guard<std::mutex> lock(ds->mtx);
+#ifdef GGML_FTQ_TEST_HOST
+        // Simulate a cancelled writer without freeing a buffer in use by the GPU.
+        if (test_host_fallback()) {
+            ds->pending[nullptr].insert(buf);
+        }
+#endif
+        // Vulkan may reuse this handle before the next writer synchronization.
+        for (auto it = ds->pending.begin(); it != ds->pending.end(); ) {
+            it->second.erase(buf);
+            if (it->second.empty()) {
+                it = ds->pending.erase(it);
+            } else {
+                ++it;
+            }
+        }
         for (auto it = ds->host_weights.begin(); it != ds->host_weights.end(); ) {
             if (it->first.buf == buf) {
                 ds->host_bytes -= it->first.size;
@@ -2259,6 +2275,9 @@ void ggml_vk_ftq_on_buffer_destroy(const vk_device_struct * device, VkBuffer buf
             }
         }
         ds->headers.erase(buf);
+#ifdef GGML_FTQ_TEST_HOST
+        GGML_ASSERT(ds->pending.count(nullptr) == 0 && "destroyed buffer retained by pending writer");
+#endif
     }
 }
 
