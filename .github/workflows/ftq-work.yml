@@ -1,0 +1,108 @@
+name: FTQ inference work
+on:
+  push:
+    branches: [ftq]
+  pull_request:
+    branches: [ftq]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FTQ_REV: 938ba892f2449d0907cf7646445521a1076731a6
+
+jobs:
+  integration:
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [cpu, vulkan]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: llama.cpp
+      - uses: actions/checkout@v4
+        with:
+          repository: lifeiteng/FTQ
+          ref: ${{ env.FTQ_REV }}
+          path: FTQ
+      - run: python3 FTQ/tests/check_hot_paths.py llama.cpp
+      - if: matrix.backend == 'vulkan'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers glslang-tools glslc spirv-tools
+      - shell: bash
+        run: |
+          options=()
+          if [[ "${{ matrix.backend }}" == vulkan ]]; then
+            options+=(-DGGML_VULKAN=ON -DGGML_VK_FTQ_TEST_HOST=ON)
+          fi
+          cmake -S llama.cpp -B build/work -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=ON \
+            -DGGML_FTQ=ON -DGGML_FTQ_USE_PACKAGE=OFF -DFTQ_TEST_COUNTERS=ON "${options[@]}"
+          cmake --build build/work --target test-ftq -j 4
+          cd build/work
+          if [[ "${{ matrix.backend }}" == vulkan ]]; then
+            # ggml excludes CPU Vulkan devices unless explicitly selected.
+            GGML_VK_VISIBLE_DEVICES=0 bin/test-ftq --subtest-host-cache
+          else
+            ctest -R '^test-ftq-work$' --no-tests=error --output-on-failure
+            ctest -R '^test-ftq$' --no-tests=error --output-on-failure
+          fi
+
+  hardware:
+    if: >-
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/ftq' &&
+      vars.FTQ_GPU_RUNNER != ''
+    runs-on: [self-hosted, "${{ vars.FTQ_GPU_RUNNER }}"]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: llama.cpp
+      - uses: actions/checkout@v4
+        with:
+          repository: lifeiteng/FTQ
+          ref: ${{ env.FTQ_REV }}
+          path: FTQ
+      - name: Run the full backend suite and require device results
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            macOS) backend=METAL; device=MTL ;;
+            Linux) backend=CUDA; device=CUDA ;;
+            *) exit 1 ;;
+          esac
+          cmake -S llama.cpp -B build/work -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=ON \
+            -DGGML_FTQ=ON -DGGML_FTQ_USE_PACKAGE=OFF -DFTQ_TEST_COUNTERS=ON "-DGGML_$backend=ON"
+          cmake --build build/work --target test-ftq -j 16
+          cd build/work
+          bin/test-ftq --subtest-work
+          bin/test-ftq 2>&1 | tee backend.log
+          grep -E "\[PASS\] +$device" backend.log
+      - name: Check configured model throughput without counters
+        if: vars.FTQ_BENCH_MODEL != '' || vars.FTQ_BENCH_MIN_TPS != ''
+        shell: bash
+        env:
+          MODEL: ${{ vars.FTQ_BENCH_MODEL }}
+          MIN_TPS: ${{ vars.FTQ_BENCH_MIN_TPS }}
+        run: |
+          test -f "$MODEL" && test -n "$MIN_TPS" || exit 1
+          backend=CUDA
+          if [[ "$RUNNER_OS" == macOS ]]; then backend=METAL; fi
+          cmake -S llama.cpp -B build/bench -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TOOLS=ON \
+            -DGGML_FTQ=ON -DGGML_FTQ_USE_PACKAGE=OFF -DFTQ_TEST_COUNTERS=OFF "-DGGML_$backend=ON"
+          cmake --build build/bench --target llama-bench -j 16
+          build/bench/bin/llama-bench -m "$MODEL" -ngl 99 -p 0 -n 32 -r 3 -o json | tee bench.json
+          python3 - <<'PY'
+          import json, math, os
+          with open("bench.json") as report:
+              row, = json.load(report)
+          minimum = float(os.environ["MIN_TPS"])
+          if not (row["n_gen"] == 32 and math.isfinite(row["avg_ts"]) and row["avg_ts"] >= minimum > 0):
+              raise SystemExit("Unexpected decode workload or throughput below configured baseline")
+          PY
