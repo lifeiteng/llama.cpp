@@ -26,6 +26,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: llama.cpp
+      - name: Reject empty workflow job lists
+        if: matrix.backend == 'cpu'
+        working-directory: llama.cpp
+        run: |
+          ruby -ryaml -e '
+            Dir[".github/workflows/*.{yaml,yml}"].each do |file|
+              jobs = YAML.safe_load(File.read(file), aliases: true)["jobs"]
+              abort "Missing jobs in #{file}" unless jobs.is_a?(Hash) && !jobs.empty?
+            end'
       - uses: actions/checkout@v4
         with:
           repository: lifeiteng/FTQ
