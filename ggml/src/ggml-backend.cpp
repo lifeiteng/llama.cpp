@@ -35,15 +35,24 @@
 
 // Buffer writes and frees converge in ggml-base. Only hold this lock for
 // registry operations, never for the scale scan on first use.
-static std::mutex ftq_mutex;
-static std::unordered_map<ggml_backend_buffer_t, std::shared_ptr<ggml_ftq_cpu_cache>> ftq_caches;
+struct ftq_registry {
+    std::mutex mutex;
+    std::unordered_map<ggml_backend_buffer_t, std::shared_ptr<ggml_ftq_cpu_cache>> caches;
+};
+
+static ftq_registry & ftq_buffers() {
+    // Global model destructors may release buffers late in process teardown.
+    static auto * registry = new ftq_registry;
+    return *registry;
+}
 
 std::shared_ptr<ggml_ftq_cpu_cache> ggml_ftq_cpu_cache_for(ggml_backend_buffer_t buffer) {
     if (!buffer || buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         return nullptr;
     }
-    std::lock_guard<std::mutex> lock(ftq_mutex);
-    auto & cache = ftq_caches[buffer];
+    auto & registry = ftq_buffers();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    auto & cache = registry.caches[buffer];
     if (!cache) {
         cache = std::make_shared<ggml_ftq_cpu_cache>();
     }
@@ -52,8 +61,14 @@ std::shared_ptr<ggml_ftq_cpu_cache> ggml_ftq_cpu_cache_for(ggml_backend_buffer_t
 
 static void invalidate_ftq(ggml_backend_buffer_t buffer) {
     if (buffer && buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
-        std::lock_guard<std::mutex> lock(ftq_mutex);
-        ftq_caches.erase(buffer);
+        auto & registry = ftq_buffers();
+        std::shared_ptr<ggml_ftq_cpu_cache> retired;
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        auto it = registry.caches.find(buffer);
+        if (it != registry.caches.end()) {
+            retired = std::move(it->second); // Release bindings after unlocking.
+            registry.caches.erase(it);
+        }
     }
 }
 #else
