@@ -4350,7 +4350,7 @@ static bool test_ftq_dup_tensor_preserves_strides(const ftq_case & c_2d, const f
 }
 
 #ifdef GGML_FTQ_TEST_HOST
-static bool test_vk_host_update(const backend_run & br, bool pinned) {
+static bool test_vk_host_update(const backend_run & br, bool pinned, bool late_usage = false) {
     ftq_case a;
     a.K = a.N = 128;
     a.rate_q3 = 32;
@@ -4366,7 +4366,9 @@ static bool test_vk_host_update(const backend_run & br, bool pinned) {
     auto buft = pinned ? ggml_backend_dev_host_buffer_type(dev) : ggml_backend_get_default_buffer_type(br.backend);
     auto bw = ggml_backend_alloc_ctx_tensors_from_buft(cw, buft);
     TEST_ASSERT(bw, "host update weights");
-    ggml_backend_buffer_set_usage(bw, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (!late_usage) {
+        ggml_backend_buffer_set_usage(bw, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
     ggml_backend_tensor_set(w, a.data.data(), 0, a.data.size());
     ggml_backend_tensor_set(src, b.data.data(), 0, b.data.size());
     auto ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
@@ -4389,6 +4391,9 @@ static bool test_vk_host_update(const backend_run & br, bool pinned) {
         auto writer = ggml_backend_dev_init(dev, nullptr);
         TEST_ASSERT(writer, "second Vulkan context");
         ggml_backend_tensor_copy_async(writer, writer, src, w);
+        if (late_usage) {
+            ggml_backend_buffer_set_usage(bw, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        }
         TEST_ASSERT(run(after), "read before submission");
         ggml_backend_synchronize(writer);
         ggml_backend_free(writer);
@@ -4435,8 +4440,12 @@ static bool test_vk_host_reuse(const backend_run & br) {
     }
     ggml_log_set(prev, user);
     TEST_ASSERT(limited && reads == 4, "host cache byte limit ignored, reads=%d", reads);
-    const bool fresh = test_vk_host_update(br, false);
-    const bool pinned = !std::getenv("GGML_TEST_VK_UMA") || test_vk_host_update(br, true);
+    const bool fresh = test_vk_host_update(br, false) && test_vk_host_update(br, false, true);
+    const bool uma = ggml_backend_dev_type(ggml_backend_get_device(br.backend)) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    if (!uma) {
+        printf("  [SKIP] %s pinned host update requires UMA\n", br.name);
+    }
+    const bool pinned = !uma || test_vk_host_update(br, true);
     TEST_ASSERT(rows && moe && fresh && pinned, "host fallback correctness");
     TEST_ASSERT(row_reads == 2 && moe_reads == 2,
                 "expected one download per slice, got GET_ROWS=%d MoE=%d", row_reads, moe_reads);

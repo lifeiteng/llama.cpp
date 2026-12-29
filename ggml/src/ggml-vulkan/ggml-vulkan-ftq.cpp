@@ -2040,7 +2040,9 @@ void ggml_vk_ftq_mul_mat_id(
 // Another context may read the old bytes between command recording and submission.
 // Keep those reads transient until all writers to the buffer have synchronized.
 void ggml_vk_ftq_pending_write(ggml_backend_vk_context * ctx, VkBuffer buf, const ggml_tensor * dst) {
-    if (cacheable_weight(dst)) {
+    // A loader may assign WEIGHTS after recording its upload.
+    const auto * base = dst->view_src ? dst->view_src : dst;
+    if (base->buffer && ggml_backend_buffer_is_vk(base->buffer)) {
         auto * ds = get_device_state(ctx->device.get(), true);
         std::lock_guard<std::mutex> lock(ds->mtx);
         ds->pending[ctx].insert(buf);

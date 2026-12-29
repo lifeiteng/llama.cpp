@@ -110,6 +110,17 @@
         }
     },
     {
+        "name": "ftq-vulkan-test",
+        "inherits": [ "base", "release", "vulkan" ],
+        "cacheVariables": {
+            "GGML_METAL": "OFF",
+            "GGML_FTQ": "ON",
+            "GGML_FTQ_USE_PACKAGE": "OFF",
+            "GGML_VK_FTQ_TEST_HOST": "ON",
+            "LLAMA_BUILD_TESTS": "ON"
+        }
+    },
+    {
         "name": "ftq-linux-x64-cuda-dev",
         "inherits": [ "base", "release" ],
         "cacheVariables": {
