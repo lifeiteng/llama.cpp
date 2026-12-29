@@ -2,6 +2,7 @@
 
 #include "ggml-cpu-impl.h"
 #include "ggml-impl.h"
+#include "ggml-ftq-cache.hpp"
 
 #include <ftq/ftq.h>
 
@@ -26,68 +27,6 @@ static void ftq_check(ftq_status st, const char * what) {
     }
 }
 
-// zero-copy view of one blob, the header is parsed without the full-blob CRC32 check
-static void ftq_view(const void * blob, size_t blob_bytes, int64_t expected_cols, int64_t expected_rows, ftq_tensor & t) {
-    if (blob_bytes < 64) {
-        GGML_ABORT("invalid FTQ blob size: %zu", blob_bytes);
-    }
-    const uint8_t * bp = (const uint8_t *) blob;
-
-    ftq_blob_layout lay = {};
-    ftq_status st = ftq_blob_parse_header_bounded(bp, blob_bytes, &lay);
-    if (st != FTQ_OK) {
-        GGML_ABORT("invalid FTQ blob header: %s", ftq_strerror(st));
-    }
-    if ((int64_t) lay.fmt.cols != expected_cols || (int64_t) lay.fmt.rows != expected_rows) {
-        GGML_ABORT("FTQ blob shape mismatch: blob=(%" PRIu32 ", %" PRIu32 "), expected=(%" PRId64 ", %" PRId64 ")",
-                lay.fmt.cols, lay.fmt.rows, expected_cols, expected_rows);
-    }
-
-    ftq_section_spans sp = {};
-    sp.payload       = bp + lay.payload_offset;
-    sp.payload_bytes = lay.payload_bytes;
-    sp.scales        = bp + lay.scales_offset;
-    sp.scales_bytes  = lay.scales_bytes;
-    if (lay.lut_bytes) {
-        sp.lut       = bp + lay.lut_offset;
-        sp.lut_bytes = lay.lut_bytes;
-    }
-    if (lay.signs_in_bytes) {
-        sp.signs_in       = bp + lay.signs_in_offset;
-        sp.signs_in_bytes = lay.signs_in_bytes;
-    }
-    if (lay.signs_out_bytes) {
-        sp.signs_out       = bp + lay.signs_out_offset;
-        sp.signs_out_bytes = lay.signs_out_bytes;
-    }
-    if (lay.row_meta_bytes) {
-        sp.row_meta       = bp + lay.row_meta_offset;
-        sp.row_meta_bytes = lay.row_meta_bytes;
-    }
-
-    st = ftq_tensor_from_sections(&lay.fmt, &sp, &t);
-    if (st != FTQ_OK) {
-        GGML_ABORT("invalid FTQ blob: %s", ftq_strerror(st));
-    }
-}
-
-// remembers the last parsed blob, consecutive work items usually use the same matrix
-struct ftq_view_cache {
-    const void * blob = nullptr;
-    ftq_tensor   t    = {};
-
-    const ftq_tensor & get(const void * blob_new, size_t blob_bytes, int64_t expected_cols, int64_t expected_rows) {
-        if (blob_new != blob) {
-            ftq_view(blob_new, blob_bytes, expected_cols, expected_rows, t);
-            blob = blob_new;
-        } else if ((int64_t) t.fmt.cols != expected_cols || (int64_t) t.fmt.rows != expected_rows) {
-            GGML_ABORT("FTQ blob shape mismatch: blob=(%" PRIu32 ", %" PRIu32 "), expected=(%" PRId64 ", %" PRId64 ")",
-                    t.fmt.cols, t.fmt.rows, expected_cols, expected_rows);
-        }
-        return t;
-    }
-};
-
 static ftq_ctx * ftq_get_serial_cpu_ctx() {
     static std::once_flag once;
     static ftq_ctx * ctx = nullptr;
@@ -101,41 +40,63 @@ static ftq_ctx * ftq_get_serial_cpu_ctx() {
 }
 
 struct ftq_weight_cache {
-    ftq_ctx       * ctx  = ftq_get_serial_cpu_ctx();
-    const void    * blob = nullptr;
-    ftq_weight    * w    = nullptr;
-    ftq_weight_info info = {};
+    ftq_ctx * ctx = ftq_get_serial_cpu_ctx();
+    std::shared_ptr<ggml_ftq_cpu_cache> shared;
+    std::shared_ptr<ftq_weight> local;
+    ftq_weight_info info{};
+    const void * last = nullptr;
 
-    ~ftq_weight_cache() {
-        if (w) {
-            ftq_weight_destroy(w);
-        }
+    explicit ftq_weight_cache(const ggml_tensor * src) :
+        shared(ggml_ftq_cpu_cache_for(src->view_src ? src->view_src->buffer : src->buffer)) {}
+
+    void bind(const void * blob, size_t bytes, std::shared_ptr<ftq_weight> & weight, ftq_weight_info & wi) {
+        const auto * base = static_cast<const uint8_t *>(blob);
+        ftq_blob_layout lay{};
+        ftq_check(ftq_blob_parse_header_bounded(base, bytes, &lay), "ftq_blob_parse_header_bounded");
+        auto section = [&](uint64_t offset, uint64_t size) {
+            return size ? ftq_buf_ptr(base + offset, size) : ftq_buf_null();
+        };
+        // Binding sections validates scales once, including non-CRC blobs.
+        ftq_sections parts;
+        ftq_sections_init(&parts);
+        parts.payload    = section(lay.payload_offset, lay.payload_bytes);
+        parts.scales     = section(lay.scales_offset, lay.scales_bytes);
+        parts.lut        = section(lay.lut_offset, lay.lut_bytes);
+        parts.signs_in   = section(lay.signs_in_offset, lay.signs_in_bytes);
+        parts.signs_out  = section(lay.signs_out_offset, lay.signs_out_bytes);
+        parts.row_meta   = section(lay.row_meta_offset, lay.row_meta_bytes);
+
+        ftq_weight_bind_desc d;
+        ftq_weight_bind_desc_init(&d);
+        d.flags = FTQ_BIND_FROM_SECTIONS;
+        d.fmt = &lay.fmt;
+        d.sections = &parts;
+        ftq_weight * raw = nullptr;
+        ftq_check(ftq_weight_bind(ctx, &d, &raw), "ftq_weight_bind");
+        weight.reset(raw, ftq_weight_destroy);
+        ftq_weight_info_init(&wi);
+        ftq_check(ftq_weight_get_info(raw, &wi), "ftq_weight_get_info");
     }
 
-    std::pair<const ftq_weight *, const ftq_weight_info *> get(
-            const void * blob_new, size_t blob_bytes, int64_t expected_cols, int64_t expected_rows) {
-        if (blob_new != blob) {
-            if (w) {
-                ftq_weight_destroy(w);
-                w = nullptr;
+    const ftq_weight * get(const void * blob, size_t bytes, int64_t cols, int64_t rows) {
+        if (blob != last) {
+            if (shared) {
+                std::unique_lock<std::mutex> lock(shared->mutex);
+                auto & e = shared->entries[{(uintptr_t) ctx, (uintptr_t) blob, bytes}];
+                lock.unlock();
+                std::call_once(e.once, [&] { bind(blob, bytes, e.weight, e.info); });
+                local = e.weight;
+                info = e.info;
+            } else {
+                bind(blob, bytes, local, info);
             }
-            ftq_tensor t = {};
-            ftq_view(blob_new, blob_bytes, expected_cols, expected_rows, t);
-
-            ftq_weight_bind_desc d;
-            ftq_weight_bind_desc_init(&d);
-            d.flags       = FTQ_BIND_FROM_HOST_TENSOR;
-            d.host_tensor = &t;
-            ftq_check(ftq_weight_bind(ctx, &d, &w), "ftq_weight_bind");
-
-            ftq_weight_info_init(&info);
-            ftq_check(ftq_weight_get_info(w, &info), "ftq_weight_get_info");
-            blob = blob_new;
-        } else if ((int64_t) info.fmt.cols != expected_cols || (int64_t) info.fmt.rows != expected_rows) {
-            GGML_ABORT("FTQ blob shape mismatch: blob=(%" PRIu32 ", %" PRIu32 "), expected=(%" PRId64 ", %" PRId64 ")",
-                    info.fmt.cols, info.fmt.rows, expected_cols, expected_rows);
+            last = blob;
         }
-        return { w, &info };
+        if (info.fmt.cols != cols || info.fmt.rows != rows) {
+            GGML_ABORT("FTQ blob shape mismatch: blob=(%" PRIu32 ", %" PRIu32 "), expected=(%" PRId64 ", %" PRId64 ")",
+                    info.fmt.cols, info.fmt.rows, cols, rows);
+        }
+        return local.get();
     }
 };
 
@@ -304,8 +265,8 @@ void ggml_cpu_ftq_mul_mat(const struct ggml_compute_params * params, struct ggml
 
         const ftq_thread_ws ws = ftq_get_thread_ws(params, ne00, ne01);
 
-        ftq_tensor t = {};
-        ftq_view(src0->data, nb02, ne00, ne01, t);
+        ftq_weight_cache cache(src0);
+        const ftq_weight * w = cache.get(src0->data, nb02, ne00, ne01);
 
         const float * x = ftq_src1_row(src1, (const char *) src1->data, ws.x);
 
@@ -323,14 +284,14 @@ void ggml_cpu_ftq_mul_mat(const struct ggml_compute_params * params, struct ggml
             ftq_get_pool(nth),
             (uint32_t) nth,
             ftq_buf_ptr(ws.gemv_ws, ws.gemv_ws_size));
-        ftq_check(ftq_cpu_linear_view(&t, nullptr, &op, &cmd), "ftq_cpu_linear_view");
+        ftq_check(ftq_linear(cache.ctx, &cmd, w, &op), "ftq_linear");
         return;
     }
 
     const ftq_thread_ws ws = ftq_get_thread_ws(params, ne00, ne01);
     const ftq_cmd cmd = ftq_cmd_cpu(nullptr, nullptr, 1u, ftq_buf_ptr(ws.gemv_ws, ws.gemv_ws_size));
 
-    ftq_view_cache cache;
+    ftq_weight_cache cache(src0);
 
     const bool src1_f32_rows = src1->type == GGML_TYPE_F32 && nb10 == sizeof(float) &&
                                nb11 >= (size_t) ne10*sizeof(float) && nb1 >= (size_t) ne0*sizeof(float);
@@ -346,7 +307,7 @@ void ggml_cpu_ftq_mul_mat(const struct ggml_compute_params * params, struct ggml
         const int64_t i02 = i12/r2;
         const int64_t i03 = i13/r3;
 
-        const ftq_tensor & t = cache.get((const char *) src0->data + i02*nb02 + i03*nb03, nb02, ne00, ne01);
+        const ftq_weight * w = cache.get((const char *) src0->data + i02*nb02 + i03*nb03, nb02, ne00, ne01);
 
         const int64_t n = std::min<int64_t>({ c1 - c, ne11 - i11, UINT32_MAX });
 
@@ -364,7 +325,7 @@ void ggml_cpu_ftq_mul_mat(const struct ggml_compute_params * params, struct ggml
             op.y                  = ftq_buf_ptr(y0, (uint64_t)(n - 1) * (uint64_t) nb1  + (uint64_t) ne01 * sizeof(float));
             op.x_row_stride_bytes = (uint64_t) nb11;
             op.y_row_stride_bytes = (uint64_t) nb1;
-            ftq_check(ftq_cpu_linear_view(&t, nullptr, &op, &cmd), "ftq_cpu_linear_view");
+            ftq_check(ftq_linear(cache.ctx, &cmd, w, &op), "ftq_linear");
         } else {
             for (int64_t j = 0; j < n; ++j) {
                 const float * x = ftq_src1_row(src1, x0 + j*nb11, ws.x);
@@ -376,7 +337,7 @@ void ggml_cpu_ftq_mul_mat(const struct ggml_compute_params * params, struct ggml
                 op.prec_flags = FTQ_PREC_F32;
                 op.x          = ftq_buf_ptr(x, (uint64_t) ne00 * sizeof(float));
                 op.y          = ftq_buf_ptr(y0 + j*nb1, (uint64_t) ne01 * sizeof(float));
-                ftq_check(ftq_cpu_linear_view(&t, nullptr, &op, &cmd), "ftq_cpu_linear_view");
+                ftq_check(ftq_linear(cache.ctx, &cmd, w, &op), "ftq_linear");
             }
         }
 
@@ -412,7 +373,7 @@ void ggml_cpu_ftq_mul_mat_id(const struct ggml_compute_params * params, struct g
         use_pool ? (uint32_t) nth        : 1u,
         ftq_buf_ptr(ws.gemv_ws, ws.gemv_ws_size));
 
-    ftq_view_cache cache;
+    ftq_weight_cache cache(src0);
 
     const int64_t u0 = use_pool ? 0       : n_units*ith/nth;
     const int64_t u1 = use_pool ? n_units : n_units*(ith + 1)/nth;
@@ -430,7 +391,7 @@ void ggml_cpu_ftq_mul_mat_id(const struct ggml_compute_params * params, struct g
             continue;
         }
 
-        const ftq_tensor & t = cache.get((const char *) src0->data + i02*nb02, nb02, ne00, ne01);
+        const ftq_weight * w = cache.get((const char *) src0->data + i02*nb02, nb02, ne00, ne01);
 
         const int64_t i11 = iid % ne11;
 
@@ -445,7 +406,7 @@ void ggml_cpu_ftq_mul_mat_id(const struct ggml_compute_params * params, struct g
         op.x          = ftq_buf_ptr(x, (uint64_t) ne00 * sizeof(float));
         op.y          = ftq_buf_ptr(y, (uint64_t) ne01 * sizeof(float));
 
-        ftq_check(ftq_cpu_linear_view(&t, nullptr, &op, &cmd), "ftq_cpu_linear_view");
+        ftq_check(ftq_linear(cache.ctx, &cmd, w, &op), "ftq_linear");
     }
 }
 
@@ -469,7 +430,7 @@ void ggml_cpu_ftq_get_rows(const struct ggml_compute_params * params, struct ggm
         return;
     }
 
-    ftq_weight_cache cache;
+    ftq_weight_cache cache(src0);
     const ftq_cmd cmd = ftq_cmd_cpu(nullptr, nullptr, 1u, ftq_buf_null());
     std::vector<int32_t> row_ids;
 
@@ -485,9 +446,9 @@ void ggml_cpu_ftq_get_rows(const struct ggml_compute_params * params, struct ggm
         const int64_t i12 = ir/(ne10*ne11);
 
         const void * blob = (const char *) src0->data + i11*nb02 + i12*nb03;
-        const auto [w, winfo] = cache.get(blob, nb02, ne00, ne01);
+        const ftq_weight * w = cache.get(blob, nb02, ne00, ne01);
 
-        if ((winfo->fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) {
+        if ((cache.info.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) {
             const int64_t slice_end = std::min<int64_t>({ ir1, (ir/ne10 + 1)*ne10, ir + (int64_t) UINT32_MAX });
             const int64_t n = slice_end - ir;
 
@@ -544,9 +505,9 @@ void ggml_cpu_ftq_get_rows(const struct ggml_compute_params * params, struct ggm
 
         if (blob != blob_dec || r < row0 || r >= row0 + n_rows) {
             // the output rotation mixes 128 rows (8 tile rows), so decode the whole group
-            const uint32_t align_rows  = (winfo->fmt.flags & FTQ_FLAG_ROT_OUT_128) ? 127u : 15u;
-            const uint32_t padded_rows = (uint32_t) (((uint64_t) winfo->fmt.rows + align_rows) & ~(uint64_t) align_rows);
-            const uint32_t group       = (winfo->fmt.flags & FTQ_FLAG_ROT_OUT_128) ? 8 : 1;
+            const uint32_t align_rows  = (cache.info.fmt.flags & FTQ_FLAG_ROT_OUT_128) ? 127u : 15u;
+            const uint32_t padded_rows = (uint32_t) (((uint64_t) cache.info.fmt.rows + align_rows) & ~(uint64_t) align_rows);
+            const uint32_t group       = (cache.info.fmt.flags & FTQ_FLAG_ROT_OUT_128) ? 8 : 1;
             const uint32_t total_tr    = padded_rows/FTQ_TILE_DIM;
 
             uint32_t tr0 = (uint32_t)(r/FTQ_TILE_DIM)/group*group;

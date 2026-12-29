@@ -4,6 +4,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "../ggml/src/ggml-ftq-cache.hpp"
 #include "gguf.h"
 
 #include <ftq/ftq.h>
@@ -431,7 +432,7 @@ struct backend_run {
 // reupload(iter) is called before each iteration after the first one and returns all outputs of all iterations
 template <typename BuildFn, typename InitFn, typename ReuploadFn>
 static int run_graph(const backend_run & br, BuildFn build, InitFn init, ReuploadFn reupload, int n_iter, bool weights_usage,
-        std::vector<std::vector<float>> & outs, const char * label) {
+        std::vector<std::vector<float>> & outs, const char * label, bool check_reuse = false) {
     ggml_init_params ip = { ggml_tensor_overhead()*32 + ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx   = ggml_init(ip);
     ggml_context * ctx_w = ggml_init(ip);
@@ -465,6 +466,7 @@ static int run_graph(const backend_run & br, BuildFn build, InitFn init, Reuploa
 
     int res = 1;
 
+    std::vector<std::weak_ptr<ftq_weight>> bindings;
     outs.clear();
     for (int iter = 0; iter < n_iter; ++iter) {
         if (iter > 0) {
@@ -475,6 +477,24 @@ static int run_graph(const backend_run & br, BuildFn build, InitFn init, Reuploa
             res = -1;
             break;
         }
+        if (check_reuse && br.is_cpu) {
+            auto cache = ggml_ftq_cpu_cache_for(buf_w);
+            if (!cache || cache->entries.empty()) {
+                fprintf(stderr, "FAIL %s: no CPU weight bindings\n", label);
+                res = -1;
+                break;
+            }
+            if (iter == 0) {
+                for (const auto & item : cache->entries) {
+                    bindings.emplace_back(item.second.weight);
+                }
+            } else if (bindings.size() != cache->entries.size() ||
+                       std::any_of(bindings.begin(), bindings.end(), [](const auto & w) { return w.expired(); })) {
+                fprintf(stderr, "FAIL %s: bindings changed on repeated evaluation\n", label);
+                res = -1;
+                break;
+            }
+        }
         for (ggml_tensor * r : results) {
             std::vector<float> v(ggml_nelements(r));
             ggml_backend_tensor_get(r, v.data(), 0, ggml_nbytes(r));
@@ -484,6 +504,13 @@ static int run_graph(const backend_run & br, BuildFn build, InitFn init, Reuploa
 
     ggml_backend_buffer_free(buf);
     ggml_backend_buffer_free(buf_w);
+    for (const auto & w : bindings) {
+        if (!w.expired()) {
+            fprintf(stderr, "FAIL %s: binding outlived its buffer\n", label);
+            res = -1;
+            break;
+        }
+    }
     ggml_free(ctx);
     ggml_free(ctx_w);
     return res;
@@ -1025,7 +1052,7 @@ static bool test_mul_mat(const backend_run & br, const ftq_case & c, int64_t B, 
     };
 
     std::vector<std::vector<float>> outs;
-    const int res = run_graph(br, build, init, no_reupload, 2, true, outs, label);
+    const int res = run_graph(br, build, init, no_reupload, 2, true, outs, label, /*check_reuse=*/true);
     TEST_ASSERT(res > 0, "%s: expected supported execution (res=%d)", label, res);
 
     const double tol = ftq_gpu_dense_tol(br, B);
@@ -1113,7 +1140,7 @@ static bool test_mul_mat_id(const backend_run & br, const ftq_case & c, int64_t 
     };
 
     std::vector<std::vector<float>> outs;
-    const int res = run_graph(br, build, init, no_reupload, 2, true, outs, label);
+    const int res = run_graph(br, build, init, no_reupload, 2, true, outs, label, /*check_reuse=*/true);
     TEST_ASSERT(res > 0, "%s: expected supported execution (res=%d)", label, res);
 
     const double tol = ftq_gpu_moe_tol(br, n_tokens, n_used);
@@ -1352,6 +1379,50 @@ static bool test_reupload_moe(const backend_run & br, const ftq_case & c, int64_
     return true;
 }
 
+// Compare warm lookups with forced rebinds on the same machine and graph.
+static bool test_cpu_ftq_reuse(const backend_run & br) {
+    ftq_case c;
+    c.K = 128;
+    c.N = 1 << 20;
+    c.rate_q3 = 8;
+    c.flags = FTQ_FLAG_ROW_TILE;
+    TEST_ASSERT(ftq_case_fill_synthetic(c, 42), "large row table");
+    ggml_tensor * w = nullptr;
+    ggml_tensor * ids = nullptr;
+    auto build = [&](ggml_context * cw, ggml_context * ctx, std::vector<ggml_tensor *> & results) {
+        w = ftq_new_tensor(cw, c);
+        ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        results.push_back(ggml_get_rows(ctx, w, ids));
+        return results;
+    };
+    auto init = [&]() {
+        const int32_t id = c.N - 1;
+        ggml_backend_tensor_set(w, c.data.data(), 0, c.data.size());
+        ggml_backend_tensor_set(ids, &id, 0, sizeof(id));
+    };
+    int64_t start = 0;
+    std::vector<int64_t> warm, cold;
+    auto before = [&](int iter) {
+        if (iter > 1) {
+            ((iter % 2) ? cold : warm).push_back(ggml_time_us() - start);
+        }
+        if (iter % 2 == 0) {
+            ggml_backend_tensor_set(w, c.data.data(), 0, 64);
+        }
+        start = ggml_time_us();
+    };
+    std::vector<std::vector<float>> outs;
+    TEST_ASSERT(run_graph(br, build, init, before, 12, true, outs, "CPU FTQ reuse") == 1, "CPU reuse graph");
+    for (const auto & out : outs) {
+        TEST_ASSERT(out == outs.front(), "CPU reuse changed output");
+    }
+    std::sort(warm.begin(), warm.end());
+    std::sort(cold.begin(), cold.end());
+    printf("CPU FTQ GET_ROWS warm %lld us, rebind %lld us\n", (long long) warm[2], (long long) cold[2]);
+    TEST_ASSERT(warm[2] * 3 < cold[2], "warm GET_ROWS still scans the full table");
+    return true;
+}
+
 static bool test_get_rows(const backend_run & br, const ftq_case & c) {
     const std::vector<int32_t> rows = { 0, 17, (int32_t) c.N - 1, (int32_t) c.N/2, 1, (int32_t) c.N - 1 };
     const int64_t n_rows = (int64_t) rows.size();
@@ -1393,7 +1464,7 @@ static bool test_get_rows(const backend_run & br, const ftq_case & c) {
     };
 
     std::vector<std::vector<float>> outs;
-    const int res = run_graph(br, build, init, no_reupload, 2, true, outs, label);
+    const int res = run_graph(br, build, init, no_reupload, 2, true, outs, label, /*check_reuse=*/true);
     TEST_ASSERT(res >= 0, "%s: run failed", label);
     if (res == 0) {
         printf("  [SKIP] %s (not supported, runs on CPU)\n", label);
@@ -4279,6 +4350,13 @@ static bool test_ftq_dup_tensor_preserves_strides(const ftq_case & c_2d, const f
 }
 
 int main(int argc, char ** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--subtest-cpu-reuse") == 0) {
+        ggml_backend_t cpu = ggml_backend_cpu_init();
+        ggml_backend_cpu_set_n_threads(cpu, 4);
+        const bool ok = test_cpu_ftq_reuse({ cpu, "CPU", true, 0 });
+        ggml_backend_free(cpu);
+        return ok ? 0 : 1;
+    }
     g_test_argv0 = argc > 0 ? argv[0] : nullptr;
     if (argc >= 2 && std::strcmp(argv[1], "--subtest-vk-shape-mismatch-dense") == 0) {
         return run_vk_shape_mismatch_subtest(false);
@@ -4580,6 +4658,9 @@ int main(int argc, char ** argv) {
     std::vector<float> ref_singleton_add[2];
 
     for (const backend_run & br : backends) {
+        if (br.is_cpu && !test_cpu_ftq_reuse(br)) {
+            return 1;
+        }
         printf("Backend %s:\n", br.name);
         for (const ftq_case & c : cases) {
             if (c.n_exp == 1) {

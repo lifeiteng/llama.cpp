@@ -30,6 +30,40 @@
 #endif
 
 
+#ifdef GGML_USE_FTQ
+#include "ggml-ftq-cache.hpp"
+
+// Buffer writes and frees converge in ggml-base. Only hold this lock for
+// registry operations, never for the scale scan on first use.
+static std::mutex ftq_mutex;
+static std::unordered_map<ggml_backend_buffer_t, std::shared_ptr<ggml_ftq_cpu_cache>> ftq_caches;
+
+std::shared_ptr<ggml_ftq_cpu_cache> ggml_ftq_cpu_cache_for(ggml_backend_buffer_t buffer) {
+    if (!buffer || buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(ftq_mutex);
+    auto & cache = ftq_caches[buffer];
+    if (!cache) {
+        cache = std::make_shared<ggml_ftq_cpu_cache>();
+    }
+    return cache;
+}
+
+static void invalidate_ftq(ggml_backend_buffer_t buffer) {
+    if (buffer && buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        std::lock_guard<std::mutex> lock(ftq_mutex);
+        ftq_caches.erase(buffer);
+    }
+}
+#else
+static inline void invalidate_ftq(ggml_backend_buffer_t) {}
+#endif
+
+static void invalidate_ftq_tensor(const ggml_tensor * tensor) {
+    invalidate_ftq(tensor->view_src ? tensor->view_src->buffer : tensor->buffer);
+}
+
 // backend buffer type
 
 const char * ggml_backend_buft_name(ggml_backend_buffer_type_t buft) {
@@ -259,6 +293,7 @@ void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
         return;
     }
 
+    invalidate_ftq(buffer);
     if (buffer->iface.free_buffer != NULL) {
         buffer->iface.free_buffer(buffer);
     }
@@ -306,6 +341,7 @@ void ggml_backend_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
         return;
     }
 
+    invalidate_ftq(buffer);
     buffer->iface.clear(buffer, value);
 }
 
@@ -327,6 +363,7 @@ bool ggml_backend_buffer_is_host(ggml_backend_buffer_t buffer) {
 
 void ggml_backend_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml_backend_buffer_usage usage) {
     GGML_ASSERT(buffer);
+    invalidate_ftq(buffer);
     buffer->usage = usage;
 
     // FIXME: add a generic callback to the buffer interface
@@ -349,6 +386,7 @@ ggml_backend_buffer_type_t ggml_backend_buffer_get_type(ggml_backend_buffer_t bu
 
 void ggml_backend_buffer_reset(ggml_backend_buffer_t buffer) {
     GGML_ASSERT(buffer);
+    invalidate_ftq(buffer);
     if (buffer->iface.reset) {
         buffer->iface.reset(buffer);
     }
@@ -356,6 +394,7 @@ void ggml_backend_buffer_reset(ggml_backend_buffer_t buffer) {
 
 bool ggml_backend_buffer_copy_tensor(const struct ggml_tensor * src, struct ggml_tensor * dst) {
     ggml_backend_buffer_t dst_buf = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    invalidate_ftq(dst_buf);
     if (dst_buf->iface.cpy_tensor) {
         return dst_buf->iface.cpy_tensor(dst_buf, src, dst);
     }
@@ -469,6 +508,7 @@ void ggml_backend_tensor_set_async(ggml_backend_t backend, struct ggml_tensor * 
         ggml_backend_synchronize(backend);
         ggml_backend_tensor_set(tensor, data, offset, size);
     } else {
+        invalidate_ftq_tensor(tensor);
         backend->iface.set_tensor_async(backend, tensor, data, offset, size);
     }
 }
@@ -510,6 +550,7 @@ void ggml_backend_tensor_set_2d_async(ggml_backend_t backend, struct ggml_tensor
 
     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
     GGML_ASSERT(offset + (n_copies-1)*stride_tensor + size <= ggml_nbytes(tensor) && "tensor write out of bounds");
+    invalidate_ftq_tensor(tensor);
     backend->iface.set_tensor_2d_async(backend, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
 }
 
@@ -546,6 +587,7 @@ void ggml_backend_tensor_set(struct ggml_tensor * tensor, const void * data, siz
     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
     GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor write out of bounds");
 
+    invalidate_ftq(buf);
     buf->iface.set_tensor(buf, tensor, data, offset, size);
 }
 
@@ -583,6 +625,7 @@ void ggml_backend_tensor_set_2d(struct ggml_tensor * tensor, const void * data, 
     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
     GGML_ASSERT(offset + (n_copies-1)*stride_tensor + size <= ggml_nbytes(tensor) && "tensor write out of bounds");
 
+    invalidate_ftq(buf);
     buf->iface.set_tensor_2d(buf, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
 }
 
@@ -625,6 +668,7 @@ void ggml_backend_tensor_set_n(struct ggml_tensor * const * tensors, const void 
     for (size_t i = 0; i < n_tensors; i++) {
         GGML_ASSERT(tensors[i] != NULL);
         ggml_backend_buffer_t tensor_buf = tensors[i]->view_src ? tensors[i]->view_src->buffer : tensors[i]->buffer;
+        invalidate_ftq(tensor_buf);
         GGML_ASSERT(tensor_buf != NULL && "tensor buffer not set");
         GGML_ASSERT(tensors[i]->data != NULL && "tensor not allocated");
         GGML_ASSERT(offsets[i] + sizes[i] <= ggml_nbytes(tensors[i]) && "tensor write out of bounds");
@@ -779,6 +823,7 @@ void ggml_backend_tensor_memset(struct ggml_tensor * tensor, uint8_t value, size
         return;
     }
 
+    invalidate_ftq(buf);
     buf->iface.memset_tensor(buf, tensor, value, offset, size);
 }
 
@@ -852,6 +897,7 @@ void ggml_backend_tensor_copy(const struct ggml_tensor * src, struct ggml_tensor
         return;
     }
 
+    invalidate_ftq_tensor(dst);
     if (ggml_backend_buffer_is_host(src->buffer)) {
         ggml_backend_tensor_set(dst, src->data, 0, ggml_nbytes(src));
     } else if (ggml_backend_buffer_is_host(dst->buffer)) {
@@ -874,6 +920,7 @@ void ggml_backend_tensor_copy_n(const struct ggml_tensor * const * srcs, struct 
     }
 
     for (size_t i = 0; i < n_tensors; ++i) {
+        invalidate_ftq_tensor(dsts[i]);
         GGML_ASSERT(ggml_are_same_layout(srcs[i], dsts[i]) && "cannot copy tensors with different layouts");
     }
 
@@ -929,6 +976,7 @@ void ggml_backend_tensor_copy_async(ggml_backend_t backend_src, ggml_backend_t b
     }
 
     GGML_ASSERT(backend_dst);
+    invalidate_ftq_tensor(dst);
     if (backend_dst->iface.cpy_tensor_async != NULL) {
         if (backend_dst->iface.cpy_tensor_async(backend_src, backend_dst, src, dst)) {
             return;
