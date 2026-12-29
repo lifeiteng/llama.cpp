@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  FTQ_REV: 938ba892f2449d0907cf7646445521a1076731a6
+  FTQ_REV: bcd9a13af1bf3051d996410c3f085e5b77ecb88a
 
 jobs:
   integration:
@@ -48,7 +48,9 @@ jobs:
           cd build/work
           if [[ "${{ matrix.backend }}" == vulkan ]]; then
             # ggml excludes CPU Vulkan devices unless explicitly selected.
-            GGML_VK_VISIBLE_DEVICES=0 bin/test-ftq --subtest-host-cache
+            export GGML_VK_VISIBLE_DEVICES=0
+            bin/test-ftq --subtest-device-work
+            bin/test-ftq --subtest-host-cache
           else
             ctest -R '^test-ftq-work$' --no-tests=error --output-on-failure
             ctest -R '^test-ftq$' --no-tests=error --output-on-failure
@@ -82,6 +84,7 @@ jobs:
           cmake --build build/work --target test-ftq -j 16
           cd build/work
           bin/test-ftq --subtest-work
+          bin/test-ftq --subtest-device-work
           bin/test-ftq 2>&1 | tee backend.log
           grep -E "\[PASS\] +$device" backend.log
       - name: Check configured model throughput without counters
