@@ -476,8 +476,8 @@ static int run_graph(const backend_run & br, BuildFn build, InitFn init, Reuploa
             reupload(iter);
         }
 #ifdef FTQ_TEST_COUNTERS
-        // Rebuild long-running CPU graphs midway without replacing their weight buffers.
-        if (br.is_cpu && n_iter >= 100 && iter == n_iter / 2) {
+        // Rebuild long-running graphs midway without replacing their weight buffers.
+        if (n_iter >= 100 && iter == n_iter / 2) {
             ggml_graph_clear(gf);
             for (auto * r : results) { ggml_build_forward_expand(gf, r); }
         }
@@ -489,6 +489,11 @@ static int run_graph(const backend_run & br, BuildFn build, InitFn init, Reuploa
             break;
         }
 #ifdef FTQ_TEST_COUNTERS
+        if (check_reuse && iter == 0 && !work.delta(FTQ_TEST_BIND) && !work.delta(FTQ_TEST_TABLE)) {
+            fprintf(stderr, "FAIL %s: no cold weight or table creation observed\n", label);
+            res = -1;
+            break;
+        }
         if (check_reuse && iter > 0 && !work.steady(label)) {
             res = -1;
             break;
@@ -1481,12 +1486,22 @@ static bool test_cpu_ftq_reuse(const backend_run & br) {
     };
     int64_t start = 0;
     std::vector<int64_t> warm, cold;
+    std::weak_ptr<ftq_weight> previous;
+    bool reused = true;
     auto before = [&](int iter) {
         if (iter > 1) {
             ((iter % 2) ? cold : warm).push_back(ggml_time_us() - start);
         }
-        if (iter % 2 == 0) {
+        auto cache = ggml_ftq_cpu_cache_for(w->buffer);
+        if (!cache || cache->entries.size() != 1) {
+            reused = false;
+        } else if (iter % 2 == 1) {
+            previous = cache->entries.begin()->second.weight;
+        } else {
+            reused &= !previous.expired();
+            cache.reset(); // Let the write release the buffer-owned cache.
             ggml_backend_tensor_set(w, c.data.data(), 0, 64);
+            reused &= previous.expired();
         }
         start = ggml_time_us();
     };
@@ -1498,11 +1513,11 @@ static bool test_cpu_ftq_reuse(const backend_run & br) {
     std::sort(warm.begin(), warm.end());
     std::sort(cold.begin(), cold.end());
     printf("CPU FTQ GET_ROWS warm %lld us, rebind %lld us\n", (long long) warm[2], (long long) cold[2]);
-    // Timing is diagnostic. test-ftq-work gates the actual scans and binds.
+    TEST_ASSERT(reused && previous.expired(), "CPU binding changed before a write or survived invalidation");
     return true;
 }
 
-static bool test_get_rows(const backend_run & br, const ftq_case & c, bool resident = true) {
+static bool test_get_rows(const backend_run & br, const ftq_case & c, bool resident = true, int iterations = 2) {
     const std::vector<int32_t> rows = { 0, 17, (int32_t) c.N - 1, (int32_t) c.N/2, 1, (int32_t) c.N - 1 };
     const int64_t n_rows = (int64_t) rows.size();
 
@@ -1543,7 +1558,7 @@ static bool test_get_rows(const backend_run & br, const ftq_case & c, bool resid
     };
 
     std::vector<std::vector<float>> outs;
-    const int res = run_graph(br, build, init, no_reupload, 2, true, outs, label, resident);
+    const int res = run_graph(br, build, init, no_reupload, iterations, true, outs, label, resident);
     TEST_ASSERT(res >= 0, "%s: run failed", label);
     if (res == 0) {
         printf("  [SKIP] %s (not supported, runs on CPU)\n", label);
@@ -4581,16 +4596,19 @@ static bool test_cpu_buffer_generation(const backend_run & br) {
     return true;
 }
 
-static bool test_cpu_work(const backend_run & br) {
-    if (!test_cpu_buffer_generation(br)) { return false; }
-    for (int rows : {1024, 65536, 1048576}) {
-        if (!test_cpu_row_work(br, rows)) { return false; }
+static bool test_backend_work(const backend_run & br) {
+    if (br.is_cpu) {
+        if (!test_cpu_buffer_generation(br)) { return false; }
+        for (int rows : {1024, 65536, 1048576}) {
+            if (!test_cpu_row_work(br, rows)) { return false; }
+        }
     }
     ftq_case c;
     c.name = "work";
     c.K = c.N = 128;
     c.rate_q3 = 32;
     TEST_ASSERT(ftq_case_fill_synthetic(c, 71), "dense work fixture");
+    if (!br.is_cpu && !test_get_rows(br, c, true, 101)) { return false; }
     if (!test_mul_mat(br, c, 1, 1, 101) || !test_mul_mat(br, c, 40, 1, 101)) { return false; }
     for (int experts : {2, 64}) {
         c.n_exp = experts;
@@ -4602,11 +4620,29 @@ static bool test_cpu_work(const backend_run & br) {
 #endif
 
 int main(int argc, char ** argv) {
-    if (argc == 2 && std::strcmp(argv[1], "--subtest-work") == 0) {
+    const bool device_work = argc == 2 && std::strcmp(argv[1], "--subtest-device-work") == 0;
+    if (device_work || (argc == 2 && std::strcmp(argv[1], "--subtest-work") == 0)) {
 #ifdef FTQ_TEST_COUNTERS
+        if (device_work) {
+            bool ran = false;
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                auto dev = ggml_backend_dev_get(i);
+                const auto type = ggml_backend_dev_type(dev);
+                if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) { continue; }
+                auto be = ggml_backend_dev_init(dev, nullptr);
+                if (!be) { return 1; }
+                const char * name = ggml_backend_dev_name(dev);
+                const int sm = std::strstr(name, "CUDA") ? ftq_query_cuda_sm_major(dev) : -1;
+                const bool ok = test_backend_work({be, name, false, sm});
+                ggml_backend_free(be);
+                if (!ok) { return 1; }
+                ran = true;
+            }
+            return ran ? 0 : 77;
+        }
         auto cpu = ggml_backend_cpu_init();
         ggml_backend_cpu_set_n_threads(cpu, 4);
-        const bool ok = test_cpu_work({cpu, "CPU", true, 0});
+        const bool ok = test_backend_work({cpu, "CPU", true, 0});
         ggml_backend_free(cpu);
         return ok ? 0 : 1;
 #else
