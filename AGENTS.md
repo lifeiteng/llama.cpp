@@ -8,7 +8,7 @@ AI-generated code is allowed. The user is 100% responsible for every line, howev
 - Cover CPU, Metal, CUDA and Vulkan including host fallback. Count actual header and weight transfers, full scans, binds, table creation and evictions. Test both resident and over-capacity behavior. Keep untrusted-input validation and numerical parity.
 - For operator changes, reproduce the regression first and add a cold positive control plus 100 warm calls. Vary table size at fixed row count and expert count at fixed top-k. Test changed IDs, graph rebuild, writes, destruction and same-address reuse. Use work counts for deterministic checks and report timings separately.
 - Run `python3 ../FTQ/tests/check_hot_paths.py .`. Build `test-ftq` with `-DLLAMA_BUILD_TESTS=ON -DGGML_FTQ=ON -DGGML_FTQ_USE_PACKAGE=OFF -DFTQ_TEST_COUNTERS=ON` against the sibling FTQ source. Run `ctest --test-dir build/work -R '^test-ftq(-work)?$' --no-tests=error --output-on-failure` for a build in `build/work`.
-- For Vulkan enable `GGML_VULKAN` and `GGML_VK_FTQ_TEST_HOST` and run `bin/test-ftq --subtest-host-cache` from the build directory. Report unavailable devices separately. Keep CI pinned to a tested FTQ revision and counters off for release benchmarks.
+- Run `bin/test-ftq --subtest-device-work` for 100 resident GPU calls with graph rebuild. For Vulkan enable `GGML_VULKAN` and `GGML_VK_FTQ_TEST_HOST` and run `bin/test-ftq --subtest-host-cache` from the build directory. Report unavailable devices separately. Keep CI pinned to a tested FTQ revision and counters off for release benchmarks.
 
 ## Upstream guidance
 
