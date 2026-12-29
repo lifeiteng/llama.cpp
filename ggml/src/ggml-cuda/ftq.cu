@@ -2,6 +2,9 @@
 #include "mm.cuh"
 
 #ifdef GGML_USE_FTQ
+#ifdef FTQ_TEST_COUNTERS
+#include "ftq_test_counters.hpp"
+#endif
 
 #include <ftq/ftq_cuda.h>
 
@@ -107,6 +110,9 @@ static ggml_cuda_ftq_state::cached_tensor ggml_cuda_ftq_get_tensor(
 
     // the header is parsed on the host, the rest of the blob stays on the device
     uint8_t hdr[64];
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_DOWNLOAD, sizeof(hdr));
+#endif
     CUDA_CHECK(cudaMemcpyAsync(hdr, d_blob, sizeof(hdr), cudaMemcpyDeviceToHost, ctx.stream()));
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
 
@@ -213,6 +219,9 @@ static ggml_cuda_ftq_state::cached_moe_table ggml_cuda_ftq_get_moe_table(
     }
 
     std::vector<uint8_t> hdrs((size_t) n_slots * 64u);
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_DOWNLOAD, hdrs.size());
+#endif
     CUDA_CHECK(cudaMemcpy2DAsync(hdrs.data(), 64u, d_blobs_base, blob_stride_bytes,
                                  64u, (size_t) n_slots, cudaMemcpyDeviceToHost, ctx.stream()));
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));

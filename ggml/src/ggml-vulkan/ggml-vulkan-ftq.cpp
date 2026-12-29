@@ -2,6 +2,9 @@
 #include <unordered_set>
 
 #ifdef GGML_USE_FTQ
+#ifdef FTQ_TEST_COUNTERS
+#include "ftq_test_counters.hpp"
+#endif
 
 #include "ggml-impl.h"
 
@@ -40,6 +43,9 @@ static void read_host_weight(vk_buffer & buf, size_t offset, void * dst, size_t 
     if (test_host_fallback()) {
         GGML_LOG_INFO("FTQ host weight read\n");
     }
+#ifdef FTQ_TEST_COUNTERS
+    ftq_test_add(FTQ_TEST_DOWNLOAD, size);
+#endif
     ggml_vk_buffer_read(buf, offset, dst, size);
 }
 
@@ -500,6 +506,9 @@ static void read_hdr64(
     sync_ctx_for_host_read(ctx, subctx);
     {
         vk_buffer mutable_buf = dev_buf;
+#ifdef FTQ_TEST_COUNTERS
+        ftq_test_add(FTQ_TEST_DOWNLOAD, 64);
+#endif
         ggml_vk_buffer_read(mutable_buf, hdr_off, out_hdr, 64u);
     }
     {
@@ -608,6 +617,9 @@ static std::shared_ptr<HostWeight> get_host_weight(
                 auto victim = std::min_element(ds->host_weights.begin(), ds->host_weights.end(),
                         [](const auto & a, const auto & b) { return a.second->last_use < b.second->last_use; });
                 ds->host_bytes -= victim->first.size;
+#ifdef FTQ_TEST_COUNTERS
+                ftq_test_add(FTQ_TEST_EVICT, 1);
+#endif
                 ds->host_weights.erase(victim);
             }
         }
