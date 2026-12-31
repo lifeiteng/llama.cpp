@@ -526,29 +526,37 @@ static bool ggml_cuda_mmvf_src1_aligned(const ggml_tensor * src1, const ggml_ten
 }
 
 static bool ggml_cuda_mmf_layout_ok(const ggml_tensor * src1, const ggml_tensor * ids, bool mul_mat_id) {
-    // F16/BF16 MMF converts src1 strides to float2 units (stride_col_y /= 2) and loads float2.
-    const size_t align = 2 * ggml_type_size(src1->type);
-    if ((!mul_mat_id && (src1->nb[1] % align) != 0) ||
-        ( mul_mat_id && (src1->nb[2] % align) != 0) ||
-        (src1->ne[1] > 1 && (src1->nb[1] % align) != 0) ||
-        (src1->ne[2] > 1 && (src1->nb[2] % align) != 0) ||
-        (src1->ne[3] > 1 && (src1->nb[3] % align) != 0)) {
+    // F16/BF16 MMF loads float2 (8-byte pointer alignment) and divides F32 stride_col_y by 2
+    // before asserting stride_col_y % 2 == 0 in mmf.cuh (16-byte stride alignment).
+    const size_t ptr_align    = 2 * ggml_type_size(src1->type);
+    const size_t stride_align = 4 * ggml_type_size(src1->type);
+    if ((!mul_mat_id && (src1->nb[1] % stride_align) != 0) ||
+        ( mul_mat_id && (src1->nb[2] % stride_align) != 0) ||
+        (src1->ne[1] > 1 && (src1->nb[1] % stride_align) != 0) ||
+        (src1->ne[2] > 1 && (src1->nb[2] % stride_align) != 0) ||
+        (src1->ne[3] > 1 && (src1->nb[3] % stride_align) != 0)) {
         return false;
     }
-    if ((src1->view_offs % align) != 0) {
+    if ((src1->view_offs % ptr_align) != 0) {
         return false;
     }
-    if (src1->data != nullptr && ((uintptr_t) src1->data % align) != 0) {
+    if (src1->data != nullptr && ((uintptr_t) src1->data % ptr_align) != 0) {
         return false;
     }
     if (mul_mat_id) {
         if (!ids || ids->nb[0] != sizeof(int32_t)) {
             return false;
         }
+        if (src1->ne[2] >= (1 << 22) || ids->ne[0] >= (1 << 10)) {
+            return false;
+        }
         if (src1->nb[1] == 0 || src1->nb[2] < src1->nb[1] || (src1->nb[2] % src1->nb[1]) != 0) {
             return false;
         }
-        if ((src1->nb[2] / src1->nb[1]) > (size_t) INT32_MAX ||
+        const size_t sis1 = src1->nb[2] / src1->nb[1];
+        if (sis1 < (size_t) src1->ne[1] ||
+            sis1 > (size_t) INT32_MAX ||
+            (src1->ne[2] > 0 && sis1 > (size_t) INT32_MAX / (size_t) src1->ne[2]) ||
             (ids->nb[1] / sizeof(int32_t)) > (size_t) INT32_MAX) {
             return false;
         }

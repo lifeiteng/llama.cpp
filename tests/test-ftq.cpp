@@ -1640,17 +1640,22 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
         printf("  [PASS] %s rel_err=%.3e\n", label, err);
     }
 
-    // H9/H10/H11 regression: ROW_TILE Dense with 4-byte-aligned (non-float2-aligned) stride or offset.
-    for (int mode = 0; mode < 5; ++mode) {
+    // H9/H10/H11/H13 regression: ROW_TILE Dense with non-16-byte-aligned stride or offset (+ positive control).
+    for (int mode = 0; mode < 7; ++mode) {
         const bool strict_f32 = (mode < 3);
         const int64_t B = (mode == 2) ? 1 : 2;
         const size_t row_bytes = (size_t) K * sizeof(float);
-        const size_t nb1 = (mode == 0 || mode == 2 || mode == 3) ? (row_bytes + 4u) : row_bytes;
+        const size_t nb1 = (mode == 0 || mode == 2 || mode == 3) ? (row_bytes + 4u) :
+                           (mode == 5) ? (row_bytes + 8u) :
+                           (mode == 6) ? (row_bytes + 16u) : row_bytes;
         const size_t off = (mode == 1 || mode == 4) ? 4u : 0u;
         const char * tag = (mode == 0) ? "rowtile_dense_nb1_1028" :
                            (mode == 1) ? "rowtile_dense_off4" :
                            (mode == 2) ? "rowtile_dense_b1_nb1_1028" :
-                           (mode == 3) ? "rowtile_dense_def_nb1_1028" : "rowtile_dense_def_off4";
+                           (mode == 3) ? "rowtile_dense_def_nb1_1028" :
+                           (mode == 4) ? "rowtile_dense_def_off4" :
+                           (mode == 5) ? "rowtile_dense_def_nb1_1032" :
+                                         "rowtile_dense_def_nb1_1040";
         ftq_case rc;
         rc.name    = tag;
         rc.K       = K;
@@ -1710,14 +1715,20 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
         printf("  [PASS] %s rel_err=%.3e\n", label, err);
     }
 
-    // H12 regression: default-precision ROW_TILE MMID with nb11=0 or transposed IDs on CUDA.
+    // H12/H13/H14 regression: default-precision ROW_TILE MMID with nb11=0, transposed IDs,
+    // 8-byte-aligned nb12=1032, or overlapping 2-slot view (nb12/nb11=1 < ne11=2) on CUDA.
     if (is_cuda) {
-        for (int h12_mode = 0; h12_mode < 2; ++h12_mode) {
-            const int64_t n_exp = 4, top_k = 2, n_tokens = 16;
+        for (int h12_mode = 0; h12_mode < 4; ++h12_mode) {
+            const int64_t n_exp = 4, ne11 = (h12_mode == 3) ? 2 : 1, top_k = 2, n_tokens = 16;
             const size_t row_bytes = (size_t) K * sizeof(float);
-            const size_t nb11 = (h12_mode == 0) ? 0u : row_bytes;
-            const size_t nb12 = (h12_mode == 0) ? (row_bytes + 16u) : row_bytes;
-            const char * tag  = (h12_mode == 0) ? "rowtile_mmid_def_nb11_0" : "rowtile_mmid_def_tids";
+            const size_t nb11 = (h12_mode == 0) ? 0u :
+                                (h12_mode == 2) ? (row_bytes + 8u) : row_bytes;
+            const size_t nb12 = (h12_mode == 0) ? (row_bytes + 16u) :
+                                (h12_mode == 2) ? (row_bytes + 8u) : row_bytes;
+            const char * tag  = (h12_mode == 0) ? "rowtile_mmid_def_nb11_0" :
+                                (h12_mode == 1) ? "rowtile_mmid_def_tids" :
+                                (h12_mode == 2) ? "rowtile_mmid_def_nb12_1032" :
+                                                  "rowtile_mmid_def_overlap_2slot";
             ftq_case rc;
             rc.name    = tag;
             rc.K       = K;
@@ -1729,9 +1740,13 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
 
             std::mt19937 rng(9572u + (uint32_t) h12_mode);
             const size_t x_stride_f = nb12 / sizeof(float);
-            std::vector<float> x_raw((size_t) n_tokens * x_stride_f, -77.0f);
+            const size_t x_raw_f = (h12_mode == 3)
+                ? ((size_t) (n_tokens + ne11 - 1) * (size_t) K)
+                : ((size_t) n_tokens * x_stride_f);
+            std::vector<float> x_raw(x_raw_f, -77.0f);
             std::vector<float> x_tok((size_t) K);
-            for (int64_t tok = 0; tok < n_tokens; ++tok) {
+            const int64_t n_rows_fill = (h12_mode == 3) ? (n_tokens + ne11 - 1) : n_tokens;
+            for (int64_t tok = 0; tok < n_rows_fill; ++tok) {
                 fill_rand(x_tok, rng);
                 std::memcpy(x_raw.data() + (size_t) tok * x_stride_f, x_tok.data(), row_bytes);
             }
@@ -1755,7 +1770,8 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
                     const int32_t e = ids[(size_t) tok * top_k + k];
                     ftq_tensor t{};
                     TEST_ASSERT(ftq_case_view(rc, e, t), "%s view", tag);
-                    TEST_ASSERT(ftq_ref_gemv_mat(t, x_raw.data() + (size_t) tok * x_stride_f,
+                    const float * x_ptr = x_raw.data() + (size_t) tok * x_stride_f + (size_t) (k % ne11) * (nb11 / sizeof(float));
+                    TEST_ASSERT(ftq_ref_gemv_mat(t, x_ptr,
                                                  ref.data() + ((size_t) tok * top_k + k) * N, w_cache[(size_t) e]),
                                 "%s ref", tag);
                 }
@@ -1770,7 +1786,7 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
             ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             ggml_backend_tensor_set(tw, rc.data.data(), 0, rc.data.size());
             ggml_tensor * tx_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) x_raw.size());
-            ggml_tensor * tx      = ggml_view_3d(ctx, tx_base, K, 1, n_tokens, nb11, nb12, 0);
+            ggml_tensor * tx      = ggml_view_3d(ctx, tx_base, K, ne11, n_tokens, nb11, nb12, 0);
             ggml_tensor * tids_b  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) ids_store.size());
             ggml_tensor * tids    = (h12_mode == 1)
                 ? ggml_transpose(ctx, ggml_view_2d(ctx, tids_b, n_tokens, top_k, (size_t) n_tokens * sizeof(int32_t), 0))
