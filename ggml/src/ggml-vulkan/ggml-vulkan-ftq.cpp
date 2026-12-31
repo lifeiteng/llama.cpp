@@ -967,6 +967,23 @@ static uint32_t ggml_vk_ftq_prec_flags(const ggml_tensor * op, bool allow_w8a8) 
     return FTQ_PREC_ALLOW_FP16 | (use_w8a8 ? FTQ_PREC_ALLOW_W8A8 : 0u);
 }
 
+static bool vk_ftq_tensor_aligned_4(const ggml_tensor * t) {
+    if (!t) {
+        return false;
+    }
+    size_t off_sum = 0;
+    for (const ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
+        off_sum += cur->view_offs;
+    }
+    if ((off_sum & 3u) != 0u) {
+        return false;
+    }
+    if (t->data != nullptr && (reinterpret_cast<uintptr_t>(t->data) & 3u) != 0u) {
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 bool ggml_vk_ftq_supports_op(const vk_device & device, const ggml_tensor * op) {
@@ -1058,6 +1075,9 @@ bool ggml_vk_ftq_supports_op(const vk_device & device, const ggml_tensor * op) {
     if ((src1->nb[1] & 3u) != 0u || (op->nb[1] & 3u) != 0u) {
         return false;
     }
+    if (!vk_ftq_tensor_aligned_4(src1) || !vk_ftq_tensor_aligned_4(op)) {
+        return false;
+    }
     if (src1->nb[1] < static_cast<size_t>(src0->ne[0]) * sizeof(float) ||
         op->nb[1] < static_cast<size_t>(src0->ne[1]) * sizeof(float)) {
         return false;
@@ -1071,6 +1091,12 @@ bool ggml_vk_ftq_supports_op(const vk_device & device, const ggml_tensor * op) {
     }
 
     if (op->op == GGML_OP_MUL_MAT) {
+        if ((src1->ne[2] > 1 && (src1->nb[2] & 3u) != 0u) ||
+            (src1->ne[3] > 1 && (src1->nb[3] & 3u) != 0u) ||
+            (op->ne[2] > 1 && (op->nb[2] & 3u) != 0u) ||
+            (op->ne[3] > 1 && (op->nb[3] & 3u) != 0u)) {
+            return false;
+        }
         size_t x_span = 0, y_span = 0;
         if (!tight_3d_span(static_cast<size_t>(src0->ne[0]) * sizeof(float), 1, 0, src1->ne[1], src1->nb[1], 1, 0, &x_span) ||
             x_span > max_ssbo_aligned) {
@@ -1086,6 +1112,9 @@ bool ggml_vk_ftq_supports_op(const vk_device & device, const ggml_tensor * op) {
     // GGML_OP_MUL_MAT_ID
     const ggml_tensor * ids = op->src[2];
     if (!ids || ids->type != GGML_TYPE_I32 || src0->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) {
+        return false;
+    }
+    if (!vk_ftq_tensor_aligned_4(ids)) {
         return false;
     }
     if (ids->ne[0] <= 0 || src1->ne[1] <= 0 || (ids->ne[0] % src1->ne[1]) != 0) {

@@ -3153,6 +3153,10 @@ static int ggml_metal_op_mul_mat_ftq(ggml_metal_op_t ctx, int idx) {
 
     ggml_tensor op_w16 = *op;
     op_w16.src[0]    = &w16;
+    if (w_type == GGML_TYPE_F32) {
+        const bool ok = ggml_prec_set_src(&op_w16, GGML_PREC_F32, 1);
+        GGML_ASSERT(ok);
+    }
     g_ftq_w16_tensor = &w16;
     g_ftq_w16_bid    = bid_w16;
     ctx->node_override     = &op_w16;

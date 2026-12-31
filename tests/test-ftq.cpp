@@ -1376,6 +1376,221 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
         TEST_ASSERT(std::isfinite(err) && err < 2e-3, "%s rel_err=%.3e", label, err);
         printf("  [PASS] %s rel_err=%.3e\n", label, err);
     }
+
+    // B8 regression: padded-stride src1 ROW_TILE MUL_MAT_ID with strict GGML_PREC_F32.
+    for (int pad_mode = 0; pad_mode < 2; ++pad_mode) {
+        const int64_t n_exp = 4, top_k = 2, n_tokens = 16;
+        const size_t nb11 = (size_t) K * sizeof(float);
+        const size_t nb12 = (pad_mode == 0) ? (2u * nb11) : (nb11 + 16u);
+        const char * tag  = (pad_mode == 0) ? "rowtile_mmid_pad" : "rowtile_mmid_pad16";
+        ftq_case rc;
+        rc.name    = tag;
+        rc.K       = K;
+        rc.N       = N;
+        rc.n_exp   = n_exp;
+        rc.rate_q3 = FTQ_BPW_8_000;
+        rc.flags   = FTQ_FLAG_ROW_TILE;
+        TEST_ASSERT(ftq_case_fill_synthetic(rc, 9501u + (uint32_t) pad_mode), "%s fixture", tag);
+
+        std::mt19937 rng(9510u + (uint32_t) pad_mode);
+        const size_t x_stride_f = nb12 / sizeof(float);
+        std::vector<float> x_raw((size_t) n_tokens * x_stride_f, -77.0f);
+        std::vector<float> x_tok((size_t) K);
+        for (int64_t tok = 0; tok < n_tokens; ++tok) {
+            fill_rand(x_tok, rng);
+            std::memcpy(x_raw.data() + (size_t) tok * x_stride_f, x_tok.data(), nb11);
+        }
+        std::vector<int32_t> ids((size_t) top_k * n_tokens);
+        for (int64_t tok = 0; tok < n_tokens; ++tok) {
+            for (int64_t k = 0; k < top_k; ++k) {
+                ids[(size_t) tok * top_k + k] = (int32_t) ((tok + k) % n_exp);
+            }
+        }
+        std::vector<float> ref((size_t) N * top_k * n_tokens);
+        std::vector<std::vector<float>> w_cache((size_t) n_exp);
+        for (int64_t tok = 0; tok < n_tokens; ++tok) {
+            for (int64_t k = 0; k < top_k; ++k) {
+                const int32_t e = ids[(size_t) tok * top_k + k];
+                ftq_tensor t{};
+                TEST_ASSERT(ftq_case_view(rc, e, t), "%s view", tag);
+                TEST_ASSERT(ftq_ref_gemv_mat(t, x_raw.data() + (size_t) tok * x_stride_f,
+                                             ref.data() + ((size_t) tok * top_k + k) * N, w_cache[(size_t) e]),
+                            "%s ref", tag);
+            }
+        }
+
+        char label[256];
+        snprintf(label, sizeof(label), "%-8s PREC_F32(%s) nb12=%zu", br.name, tag, nb12);
+        ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx_w = ggml_init(ip);
+        ggml_context * ctx   = ggml_init(ip);
+        ggml_tensor * tw   = ftq_new_tensor(ctx_w, rc);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(tw, rc.data.data(), 0, rc.data.size());
+        ggml_tensor * tx_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) x_raw.size());
+        ggml_tensor * tx      = ggml_view_3d(ctx, tx_base, K, 1, n_tokens, nb11, nb12, 0);
+        ggml_tensor * tids    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, n_tokens);
+        ggml_tensor * mm      = ggml_mul_mat_id(ctx, tw, tx, tids);
+        TEST_ASSERT(ggml_prec_set_src(mm, GGML_PREC_F32, 1), "%s prec_set_src", label);
+        TEST_ASSERT(ggml_backend_supports_op(br.backend, mm), "%s unsupported", label);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+        ggml_backend_tensor_set(tx_base, x_raw.data(), 0, x_raw.size() * sizeof(float));
+        ggml_backend_tensor_set(tids, ids.data(), 0, ids.size() * sizeof(int32_t));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, mm);
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s compute", label);
+        std::vector<float> out(ref.size());
+        ggml_backend_tensor_get(mm, out.data(), 0, out.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx);
+        ggml_free(ctx_w);
+        double err = rel_err(out.data(), ref.data(), ref.size());
+        TEST_ASSERT(std::isfinite(err) && err < 1e-4, "%s rel_err=%.3e", label, err);
+        printf("  [PASS] %s rel_err=%.3e\n", label, err);
+    }
+
+    // H4 regression: accumulator-only GGML_PREC_F32 on large-batch ROW_TILE dense and MMID.
+    for (int64_t B : { (int64_t) 40, (int64_t) 160 }) {
+        ftq_case rc;
+        rc.name    = "rowtile_acc_dense";
+        rc.K       = K;
+        rc.N       = N;
+        rc.n_exp   = 1;
+        rc.rate_q3 = FTQ_BPW_8_000;
+        rc.flags   = FTQ_FLAG_ROW_TILE;
+        TEST_ASSERT(ftq_case_fill_synthetic(rc, 9520u + (uint32_t) B), "rowtile_acc_dense fixture");
+        std::mt19937 rng(9530u + (uint32_t) B);
+        std::vector<float> x((size_t) K * B);
+        fill_rand(x, rng);
+        std::vector<float> ref((size_t) N * B), w_scratch;
+        ftq_tensor t{};
+        TEST_ASSERT(ftq_case_view(rc, 0, t), "rowtile_acc_dense view");
+        for (int64_t b = 0; b < B; ++b) {
+            TEST_ASSERT(ftq_ref_gemv_mat(t, x.data() + (size_t) b * K, ref.data() + (size_t) b * N, w_scratch), "rowtile_acc_dense ref");
+        }
+        char label[256];
+        snprintf(label, sizeof(label), "%-8s PREC_F32_ACC(rowtile_dense) B=%" PRId64, br.name, B);
+        ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx_w = ggml_init(ip);
+        ggml_context * ctx   = ggml_init(ip);
+        ggml_tensor * tw = ftq_new_tensor(ctx_w, rc);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(tw, rc.data.data(), 0, rc.data.size());
+        ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, B);
+        ggml_tensor * mm = ggml_mul_mat(ctx, tw, tx);
+        TEST_ASSERT(ggml_prec_set_acc(mm, GGML_PREC_F32), "%s prec_set_acc", label);
+        TEST_ASSERT(ggml_backend_supports_op(br.backend, mm), "%s unsupported", label);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+        ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, mm);
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s compute", label);
+        std::vector<float> out(ref.size());
+        ggml_backend_tensor_get(mm, out.data(), 0, out.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx);
+        ggml_free(ctx_w);
+        double err = rel_err(out.data(), ref.data(), ref.size());
+        TEST_ASSERT(std::isfinite(err) && err < 1e-4, "%s rel_err=%.3e", label, err);
+        printf("  [PASS] %s rel_err=%.3e\n", label, err);
+    }
+    {
+        const int64_t n_exp = 4, top_k = 2, n_tokens = 40;
+        ftq_case rc;
+        rc.name    = "rowtile_acc_mmid";
+        rc.K       = K;
+        rc.N       = N;
+        rc.n_exp   = n_exp;
+        rc.rate_q3 = FTQ_BPW_8_000;
+        rc.flags   = FTQ_FLAG_ROW_TILE;
+        TEST_ASSERT(ftq_case_fill_synthetic(rc, 9540u), "rowtile_acc_mmid fixture");
+        std::mt19937 rng(9541u);
+        std::vector<float> x((size_t) K * n_tokens);
+        fill_rand(x, rng);
+        std::vector<int32_t> ids((size_t) top_k * n_tokens);
+        for (int64_t tok = 0; tok < n_tokens; ++tok) {
+            for (int64_t k = 0; k < top_k; ++k) {
+                ids[(size_t) tok * top_k + k] = (int32_t) ((tok + k) % n_exp);
+            }
+        }
+        std::vector<float> ref((size_t) N * top_k * n_tokens);
+        std::vector<std::vector<float>> w_cache((size_t) n_exp);
+        for (int64_t tok = 0; tok < n_tokens; ++tok) {
+            for (int64_t k = 0; k < top_k; ++k) {
+                const int32_t e = ids[(size_t) tok * top_k + k];
+                ftq_tensor t{};
+                TEST_ASSERT(ftq_case_view(rc, e, t), "rowtile_acc_mmid view");
+                TEST_ASSERT(ftq_ref_gemv_mat(t, x.data() + (size_t) tok * K,
+                                             ref.data() + ((size_t) tok * top_k + k) * N, w_cache[(size_t) e]),
+                            "rowtile_acc_mmid ref");
+            }
+        }
+        char label[256];
+        snprintf(label, sizeof(label), "%-8s PREC_F32_ACC(rowtile_mmid) tokens=%" PRId64, br.name, n_tokens);
+        ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx_w = ggml_init(ip);
+        ggml_context * ctx   = ggml_init(ip);
+        ggml_tensor * tw   = ftq_new_tensor(ctx_w, rc);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(tw, rc.data.data(), 0, rc.data.size());
+        ggml_tensor * tx   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, n_tokens);
+        ggml_tensor * tids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, n_tokens);
+        ggml_tensor * mm   = ggml_mul_mat_id(ctx, tw, tx, tids);
+        TEST_ASSERT(ggml_prec_set_acc(mm, GGML_PREC_F32), "%s prec_set_acc", label);
+        TEST_ASSERT(ggml_backend_supports_op(br.backend, mm), "%s unsupported", label);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+        ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
+        ggml_backend_tensor_set(tids, ids.data(), 0, ids.size() * sizeof(int32_t));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, mm);
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s compute", label);
+        std::vector<float> out(ref.size());
+        ggml_backend_tensor_get(mm, out.data(), 0, out.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx);
+        ggml_free(ctx_w);
+        double err = rel_err(out.data(), ref.data(), ref.size());
+        TEST_ASSERT(std::isfinite(err) && err < 1e-4, "%s rel_err=%.3e", label, err);
+        printf("  [PASS] %s rel_err=%.3e\n", label, err);
+    }
+    return true;
+}
+
+static bool test_vk_unaligned_mm_rejected(const backend_run & br, const ftq_case & dense_c, const ftq_case & moe_c) {
+    if (std::strncmp(br.name, "Vulkan", 6) != 0) {
+        return true;
+    }
+    ggml_init_params ip = { ggml_tensor_overhead() * 24 + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * tw   = ftq_new_tensor(ctx, dense_c);
+    ggml_tensor * xb   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, dense_c.K * 2 + 4);
+    ggml_tensor * x_u  = ggml_view_2d(ctx, xb, dense_c.K, 2, (size_t) dense_c.K * sizeof(float), 1);
+    ggml_tensor * mm_u = ggml_mul_mat(ctx, tw, x_u);
+
+    ggml_tensor * we     = ftq_new_tensor(ctx, moe_c);
+    ggml_tensor * xeb    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, moe_c.K * 2 + 4);
+    ggml_tensor * xe_ok  = ggml_view_3d(ctx, xeb, moe_c.K, 1, 2, (size_t) moe_c.K * sizeof(float), (size_t) moe_c.K * sizeof(float), 0);
+    ggml_tensor * xe_u   = ggml_view_3d(ctx, xeb, moe_c.K, 1, 2, (size_t) moe_c.K * sizeof(float), (size_t) moe_c.K * sizeof(float), 1);
+    ggml_tensor * ib     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
+    ggml_tensor * i_ok   = ggml_view_2d(ctx, ib, 2, 2, 2 * sizeof(int32_t), 0);
+    ggml_tensor * i_u    = ggml_view_2d(ctx, ib, 2, 2, 2 * sizeof(int32_t), 1);
+    ggml_tensor * mmi_iu = ggml_mul_mat_id(ctx, we, xe_ok, i_u);
+    ggml_tensor * mmi_xu = ggml_mul_mat_id(ctx, we, xe_u, i_ok);
+
+    const bool ok_mm  = !ggml_backend_supports_op(br.backend, mm_u);
+    const bool ok_iu  = !ggml_backend_supports_op(br.backend, mmi_iu);
+    const bool ok_xu  = !ggml_backend_supports_op(br.backend, mmi_xu);
+    ggml_free(ctx);
+    TEST_ASSERT(ok_mm && ok_iu && ok_xu,
+                "%s unaligned +1 byte views must be rejected (mm=%d mmi_ids=%d mmi_x=%d)",
+                br.name, (int) !ok_mm, (int) !ok_iu, (int) !ok_xu);
+    printf("  [PASS] %-8s UNALIGNED_MM_MOE_REJECTED (+1 byte views)\n", br.name);
     return true;
 }
 
@@ -5826,6 +6041,7 @@ int main(int argc, char ** argv) {
             ok = ok && test_vk_unaligned_src1_prefill(br, pool);
             ok = ok && test_vk_rotout_get_rows_large(br, cpu_be, pool);
             ok = ok && test_vk_transposed_ids_moe(br, cpu_be, cases[5]);
+            ok = ok && test_vk_unaligned_mm_rejected(br, cases[1], cases[5]);
             ok = ok && test_vk_large_moe_batch(br, cases[8]);
             ok = ok && test_vk_prefill_modes_and_scratch(br, pool);
         }

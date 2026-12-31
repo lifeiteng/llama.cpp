@@ -723,8 +723,10 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
     cudaStream_t stream = ctx.stream();
 
-    GGML_ASSERT(nb12 % nb11 == 0);
-    GGML_ASSERT(nb2  % nb1  == 0);
+    const size_t src1_row_bytes = ggml_row_size(src1->type, ne10);
+    const bool src1_stride_mult = (nb11 > 0) && (nb12 % nb11 == 0) &&
+        ((nb12 / nb11) <= (size_t) (INT32_MAX / std::max<int64_t>(1, ne12)));
+    const int64_t r12 = src1_stride_mult ? (int64_t) (nb12 / nb11) : ne11;
 
     const ggml_type type_src1_sorted = (src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc))
         || ggml_is_quantized(src0->type) || ggml_needs_scale(src0->type) ? GGML_TYPE_F32 : src0->type;
@@ -776,7 +778,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             if (expert_to_use >= 0) {
                 const int32_t pos = expert_offsets[expert_to_use]++;
                 ids_from_sorted_host[i12*n_expert_used + iex] = pos;
-                ids_to_sorted_host[pos] = i12*ne11 + iex % ne11;
+                ids_to_sorted_host[pos] = i12*r12 + iex % ne11;
             } else {
                 ids_from_sorted_host[i12*n_expert_used + iex] = ne_sorted;
             }
@@ -793,11 +795,31 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int32_t * ids_from_sorted = ids_buf_dev.ptr + 1*ne_get_rows;
 
     // only the slots that are not skipped have a sorted row
+    ggml_cuda_pool_alloc<char> src1_packed(ctx.pool());
     if (ne_sorted > 0) {
-        get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
-            ne10, nb11, nb12, nb13,
-            ne_sorted, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
-            ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, stream);
+        if (src1_stride_mult) {
+            get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
+                ne10, nb11, nb12, nb13,
+                ne_sorted, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
+                ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, stream);
+        } else {
+            src1_packed.alloc((size_t) ne12 * (size_t) ne11 * src1_row_bytes);
+            for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                CUDA_CHECK(cudaMemcpy2DAsync(
+                    src1_packed.ptr + (size_t) i12 * (size_t) ne11 * src1_row_bytes,
+                    src1_row_bytes,
+                    (const char *) src1->data + (size_t) i12 * nb12,
+                    nb11,
+                    src1_row_bytes,
+                    (size_t) ne11,
+                    cudaMemcpyDeviceToDevice,
+                    stream));
+            }
+            get_rows_cuda(src1_packed.ptr, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
+                ne10, src1_row_bytes, (size_t) ne11 * src1_row_bytes, (size_t) ne12 * (size_t) ne11 * src1_row_bytes,
+                ne_sorted, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
+                ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, stream);
+        }
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -853,8 +875,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
 
     get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, dst->data, dst->type,
-        ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
-        ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
+        ne0, ne0*ts_dst_sorted, 0, 0,
+        n_expert_used, ne12, 1, sizeof(int32_t), n_expert_used*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
         nb1, nb2, nb3, stream);
     return false;
 }
