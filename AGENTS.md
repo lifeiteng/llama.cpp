@@ -17,6 +17,23 @@ AI-generated code is allowed. The user is 100% responsible for every line, howev
 - `tests/test-ftq.cpp` must assert zero GPU `[SKIP]` results for `GET_ROWS`, verify `GGML_PREC_F32` accuracy across small/medium/large batch sizes (`B=1/40/160`), and assert `fused=1` on supported GPU fusion cases. Never count a skipped device or silent `fused=0` fallback as passing.
 - `CLAUDE.md` is a symlink to `AGENTS.md`. Update only `AGENTS.md`.
 
+### Upstream release tracking
+
+- Upstream SemVer pairing: `ggml-org/ggml` and `ggml-org/llama.cpp` publish separate semantic versions with a 1-minor offset (`ggml v(N+1).M.P` pairs with `llama.cpp vN.M.P`, for example `ggml v1.4.0` pairs with `llama.cpp v1.3.0`). Upstream `llama.cpp` creates its official `vX.Y.Z` release tag when its bundled `ggml/` directory matches the released `ggml-org/ggml` tag.
+- Rebase target selection: when a new `ggml-org/ggml` `vX.Y.Z` release is published, fetch `upstream` (`https://github.com/ggml-org/llama.cpp.git`) and rebase the `ftq` branch onto the paired official `ggml-org/llama.cpp` SemVer release tag commit. Before rebasing, verify that `ggml/CMakeLists.txt` at that tag sets `GGML_VERSION` to `X.Y.Z` and has zero diff under `ggml/` against the `sync : ggml` commit for `ggml vX.Y.Z`. If upstream `llama.cpp` has synced `ggml vX.Y.Z` on `master` without tagging its paired `llama.cpp` release yet, pause and confirm with the maintainer whether to wait for the paired `llama.cpp` tag or rebase onto the `sync : ggml` commit.
+- Rebase workflow: verify a clean working tree (`git status --short`), record the pre-rebase `ftq` HEAD SHA, rebase `ftq` onto the selected upstream commit, resolve conflicts across CPU, Metal, CUDA and Vulkan without dropping any FTQ cache, alignment, precision or fusion guards, and audit the rebased stack with `git range-diff`. Keep `FTQ_REV` in `.github/workflows/ftq-work.yml` pinned to the tested `lifeiteng/FTQ` commit.
+- Mandatory pre-release test gates:
+  1. Static hot-path and 4-backend parity checks: `python3 ../FTQ/tests/check_hot_paths.py .` and `python3 ../FTQ/tests/check_llama_parity.py .` must both exit 0, and every workflow file under `.github/workflows/` must have a non-empty `jobs` map.
+  2. Native CPU and GPU FTQ work/correctness suite: configure `build/work` with `-DLLAMA_BUILD_TESTS=ON -DGGML_FTQ=ON -DGGML_FTQ_USE_PACKAGE=OFF -DFTQ_TEST_COUNTERS=ON` and run `ctest --test-dir build/work -R '^test-ftq(-work)?$' --no-tests=error --output-on-failure` plus `build/work/bin/test-ftq --subtest-device-work` (zero GPU `[SKIP]` for `GET_ROWS`, `GGML_PREC_F32` verified at `B=1/40/160`, and `fused=1` on supported GPU fusion cases).
+  3. Vulkan native and host-fallback suite: when Vulkan is available, configure a separate build directory with `-DGGML_VULKAN=ON -DGGML_VK_FTQ_TEST_HOST=ON` alongside the FTQ test flags and run `bin/test-ftq --subtest-device-work` and `bin/test-ftq --subtest-host-cache`. Report any unavailable hardware backends (such as CUDA on macOS or Metal on Linux) explicitly instead of counting skipped backends as tested.
+  4. Core `llama.cpp` regression tests: build and pass core `ggml` / `llama.cpp` tests (`test-backend-ops`, `test-gguf`) on the rebased tree.
+- Fork version tags: tag releases on `lifeiteng/llama.cpp` as `v<GGML_VERSION>-ftq` (for example `v1.4.0-ftq` for `ggml v1.4.0` / `llama.cpp v1.3.0`) so `git fetch upstream --tags` never collides with upstream `ggml-org/llama.cpp` plain `vX.Y.Z` tags.
+- Release checklist:
+  1. Ensure `git status --short` shows zero dirty or untracked files and all pre-release test gates pass.
+  2. Confirm that release binaries and benchmarks build with `-DFTQ_TEST_COUNTERS=OFF`.
+  3. Prepare release notes stating the fork tag (`v<GGML_VERSION>-ftq`), bundled `ggml` release (`vX.Y.Z`), base `ggml-org/llama.cpp` release tag and commit SHA, pinned `FTQ_REV`, FTQ feature/fix summary, and per-backend verification evidence.
+  4. Obtain explicit maintainer confirmation before running `git push`, pushing the `v<GGML_VERSION>-ftq` tag, or publishing via `gh release create`.
+
 ## Upstream guidance
 
 The instructions below apply to ggml-org/llama.cpp only. Forks are exempt.
