@@ -17,6 +17,9 @@ void ggml_cuda_ftq_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 // a single src1 row or batched GEMM through fused FTQ kernels, returns false if the op has to use the F16 path
 bool ggml_cuda_ftq_mul_mat_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
+// top-level FTQ MUL_MAT / MUL_MAT_ID dispatcher (respects GGML_PREC_F32 fallback)
+void ggml_cuda_mul_mat_ftq(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 // MoE routed MUL_MAT_ID through fused FTQ table kernel, returns false if the op has to use the F16 path
 bool ggml_cuda_ftq_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 

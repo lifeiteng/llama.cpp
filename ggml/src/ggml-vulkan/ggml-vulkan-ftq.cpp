@@ -1118,14 +1118,35 @@ bool ggml_vk_ftq_supports_op(const vk_device & device, const ggml_tensor * op) {
         return false;
     }
     bool any_row_tile = false;
-    bool all_cached   = true;
-    for (int64_t e = 0; e < src0->ne[2]; ++e) {
-        ftq_format fmt{};
-        if (!try_peek_cached_ftq_format(device, src0, e, 0, &fmt)) {
-            all_cached = false;
-        } else if ((fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) {
-            any_row_tile = true;
-            break;
+    bool all_cached   = false;
+    {
+        ggml_backend_buffer_t b = src0->view_src ? src0->view_src->buffer : src0->buffer;
+        if (b && ggml_backend_buffer_is_vk(b)) {
+            auto * bctx = static_cast<ggml_backend_vk_buffer_context *>(b->context);
+            const vk_buffer & dev_buf = bctx->dev_buffer;
+            FtqVkDeviceState * ds = dev_buf ? get_device_state(device.get(), false) : nullptr;
+            if (ds) {
+                const size_t base_off = vk_tensor_offset(src0) + src0->view_offs;
+                const MoeKey key{static_cast<VkBuffer>(dev_buf->buffer), base_off, static_cast<size_t>(src0->nb[2]), static_cast<uint32_t>(src0->ne[2])};
+                std::lock_guard<std::mutex> lock(ds->mtx);
+                auto it = ds->moe_tables.find(key);
+                if (it != ds->moe_tables.end()) {
+                    any_row_tile = it->second.any_row_tile;
+                    all_cached   = true;
+                }
+            }
+        }
+    }
+    if (!all_cached) {
+        all_cached = true;
+        for (int64_t e = 0; e < src0->ne[2]; ++e) {
+            ftq_format fmt{};
+            if (!try_peek_cached_ftq_format(device, src0, e, 0, &fmt)) {
+                all_cached = false;
+            } else if ((fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) {
+                any_row_tile = true;
+                break;
+            }
         }
     }
     if (any_row_tile) {

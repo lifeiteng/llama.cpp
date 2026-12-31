@@ -217,24 +217,23 @@ static __global__ void ftq_get_rows_f32_checked_kernel(
         int64_t r2, int64_t r3,
         size_t nb10, size_t nb11, size_t nb12,
         size_t nb1, size_t nb2, size_t nb3) {
-    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t row = (int64_t) blockIdx.y * blockDim.y + threadIdx.y;
-    const int64_t sl  = (int64_t) blockIdx.z;
-    if (col >= K || row >= ne10 || sl >= ne11 * ne12) {
-        return;
-    }
-    const int64_t i11 = sl % ne11;
-    const int64_t i12 = sl / ne11;
-    const int64_t i02 = i11 / r2;
-    const int64_t i03 = i12 / r3;
-    int32_t row_id = 0;
-    memcpy(&row_id, ids_bytes + (size_t) row * nb10 + (size_t) i11 * nb11 + (size_t) i12 * nb12, sizeof(int32_t));
-    float val = 0.0f;
-    if (row_id >= 0 && (int64_t) row_id < N) {
+    const int64_t total_sl = ne11 * ne12;
+    for (int64_t sl = (int64_t) blockIdx.z; sl < total_sl; sl += (int64_t) gridDim.z) {
+        const int64_t i11 = sl % ne11;
+        const int64_t i12 = sl / ne11;
+        const int64_t i02 = i11 / r2;
+        const int64_t i03 = i12 / r3;
         const int64_t mat_idx = i03 * ne02 + i02;
-        val = w32[(mat_idx * N + (int64_t) row_id) * K + col];
+        for (int64_t row = (int64_t) blockIdx.y * blockDim.y + threadIdx.y; row < ne10; row += (int64_t) gridDim.y * blockDim.y) {
+            int32_t row_id = 0;
+            memcpy(&row_id, ids_bytes + (size_t) row * nb10 + (size_t) i11 * nb11 + (size_t) i12 * nb12, sizeof(int32_t));
+            const bool in_bounds = (row_id >= 0 && (int64_t) row_id < N);
+            for (int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; col < K; col += (int64_t) gridDim.x * blockDim.x) {
+                const float val = in_bounds ? w32[(mat_idx * N + (int64_t) row_id) * K + col] : 0.0f;
+                memcpy(dst_bytes + (size_t) row * nb1 + (size_t) i11 * nb2 + (size_t) i12 * nb3 + (size_t) col * sizeof(float), &val, sizeof(float));
+            }
+        }
     }
-    memcpy(dst_bytes + (size_t) row * nb1 + (size_t) i11 * nb2 + (size_t) i12 * nb3 + (size_t) col * sizeof(float), &val, sizeof(float));
 }
 
 void ggml_cuda_ftq_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -312,9 +311,9 @@ void ggml_cuda_ftq_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const uint32_t by = (uint32_t) std::min<int64_t>(4, 256 / bx);
     const dim3 block(bx, by, 1);
     const dim3 grid(
-        (uint32_t) ((K + bx - 1) / bx),
-        (uint32_t) ((ne10 + by - 1) / by),
-        (uint32_t) (ne11 * ne12));
+        (uint32_t) std::min<int64_t>(65535, (K + bx - 1) / bx),
+        (uint32_t) std::min<int64_t>(65535, (ne10 + by - 1) / by),
+        (uint32_t) std::min<int64_t>(65535, ne11 * ne12));
     ftq_get_rows_f32_checked_kernel<<<grid, block, 0, ctx.stream()>>>(
         w32_alloc.get(),
         (const char *) src1->data,

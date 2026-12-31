@@ -2051,7 +2051,7 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 #ifdef GGML_USE_FTQ
 // a single src1 row uses the fused FTQ gemv, otherwise the weights are dequantized to F16 into a pool buffer
 // and the regular F16 path runs on the dequantized copy
-static void ggml_cuda_mul_mat_ftq(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_mul_mat_ftq(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
 
