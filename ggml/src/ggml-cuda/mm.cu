@@ -525,16 +525,17 @@ static bool ggml_cuda_mmvf_src1_aligned(const ggml_tensor * src1, const ggml_ten
     return true;
 }
 
-static bool ggml_cuda_mmf_layout_ok(const ggml_tensor * src1, const ggml_tensor * ids, bool mul_mat_id) {
-    // F16/BF16 MMF loads float2 (8-byte pointer alignment) and divides F32 stride_col_y by 2
-    // before asserting stride_col_y % 2 == 0 in mmf.cuh (16-byte stride alignment).
-    const size_t ptr_align    = 2 * ggml_type_size(src1->type);
-    const size_t stride_align = 4 * ggml_type_size(src1->type);
-    if ((!mul_mat_id && (src1->nb[1] % stride_align) != 0) ||
-        ( mul_mat_id && (src1->nb[2] % stride_align) != 0) ||
-        (src1->ne[1] > 1 && (src1->nb[1] % stride_align) != 0) ||
-        (src1->ne[2] > 1 && (src1->nb[2] % stride_align) != 0) ||
-        (src1->ne[3] > 1 && (src1->nb[3] % stride_align) != 0)) {
+static bool ggml_cuda_mmf_layout_ok(enum ggml_type src0_type, const ggml_tensor * src1, const ggml_tensor * ids, bool mul_mat_id) {
+    // F32 MMF loads scalar float (4-byte ptr alignment) and asserts stride_col_y % 2 == 0 (8-byte col stride).
+    // F16/BF16 MMF loads float2 (8-byte ptr alignment) and divides stride_col_y by 2 before asserting % 2 == 0 (16-byte col stride).
+    const size_t ts               = ggml_type_size(src1->type);
+    const size_t ptr_align        = (src0_type == GGML_TYPE_F32) ? ts : 2 * ts;
+    const size_t stride_col_align = (src0_type == GGML_TYPE_F32) ? 2 * ts : 4 * ts;
+    if ((!mul_mat_id && (src1->nb[1] % stride_col_align) != 0) ||
+        ( mul_mat_id && (src1->nb[2] % stride_col_align) != 0) ||
+        (src1->ne[1] > 1 && (src1->nb[1] % ptr_align) != 0) ||
+        (src1->ne[2] > 1 && (src1->nb[2] % ptr_align) != 0) ||
+        (src1->ne[3] > 1 && (src1->nb[3] % ptr_align) != 0)) {
         return false;
     }
     if ((src1->view_offs % ptr_align) != 0) {
@@ -638,7 +639,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
         return false;
     }
-    if (ggml_cuda_mmf_allowed_for_prec(src0, dst) && ggml_cuda_mmf_layout_ok(src1, nullptr, false) && src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+    if (ggml_cuda_mmf_allowed_for_prec(src0, dst) && ggml_cuda_mmf_layout_ok(src0->type, src1, nullptr, false) && src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         if (dst->type != GGML_TYPE_F32) {
             // MMF writes only F32
             ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {
@@ -707,7 +708,7 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
         return false;
     }
 
-    if (ggml_cuda_mmf_allowed_for_prec(src0, dst) && ggml_cuda_mmf_layout_ok(src1, dst->src[2], true) && src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+    if (ggml_cuda_mmf_allowed_for_prec(src0, dst) && ggml_cuda_mmf_layout_ok(src0->type, src1, dst->src[2], true) && src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
         return false;
     }
 
@@ -769,7 +770,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return scale_fold;
         }
 
-        if (ggml_cuda_mmf_allowed_for_prec(src0, dst) && ggml_cuda_mmf_layout_ok(src1, ids, true) && src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+        if (ggml_cuda_mmf_allowed_for_prec(src0, dst) && ggml_cuda_mmf_layout_ok(src0->type, src1, ids, true) && src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
             if (dst->type != GGML_TYPE_F32) {
                 // MMF writes only F32
                 ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {

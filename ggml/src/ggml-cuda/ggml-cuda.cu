@@ -2063,6 +2063,23 @@ void ggml_cuda_mul_mat_ftq(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         return;
     }
 
+    ggml_cuda_pool_alloc<float> src1_cont_alloc(ctx.pool());
+    ggml_tensor src1_cont;
+    ggml_tensor * src1_eff = src1;
+    if (dst->op == GGML_OP_MUL_MAT && src1->nb[1] < (size_t) src1->ne[0] * sizeof(float)) {
+        src1_cont_alloc.alloc(ggml_nelements(src1));
+        ggml_cuda_ftq_pack_f32(ctx, src1, src1_cont_alloc.get());
+        src1_cont           = *src1;
+        src1_cont.nb[0]     = sizeof(float);
+        src1_cont.nb[1]     = src1_cont.nb[0] * src1_cont.ne[0];
+        src1_cont.nb[2]     = src1_cont.nb[1] * src1_cont.ne[1];
+        src1_cont.nb[3]     = src1_cont.nb[2] * src1_cont.ne[2];
+        src1_cont.data      = src1_cont_alloc.get();
+        src1_cont.view_src  = nullptr;
+        src1_cont.view_offs = 0;
+        src1_eff            = &src1_cont;
+    }
+
     if (!ggml_cuda_ftq_allow_fp16(dst)) {
         ggml_cuda_pool_alloc<float> w32_alloc(ctx.pool(), ggml_nelements(src0));
         ggml_cuda_ftq_dequant_f32(ctx, src0, w32_alloc.get());
@@ -2079,6 +2096,7 @@ void ggml_cuda_mul_mat_ftq(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
         ggml_tensor dst_w32 = *dst;
         dst_w32.src[0] = &w32;
+        dst_w32.src[1] = src1_eff;
         cublasHandle_t cublas_h = ctx.cublas_handle();
         CUBLAS_CHECK(cublasSetMathMode(cublas_h, CUBLAS_DEFAULT_MATH));
         ggml_cuda_op_mul_mat(ctx, &dst_w32);
@@ -2102,6 +2120,7 @@ void ggml_cuda_mul_mat_ftq(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // callees may read the weights through dst->src[0]; avoid mutating the shared graph node
     ggml_tensor dst_w16 = *dst;
     dst_w16.src[0] = &w16;
+    dst_w16.src[1] = src1_eff;
     ggml_cuda_op_mul_mat(ctx, &dst_w16);
 }
 #endif // GGML_USE_FTQ

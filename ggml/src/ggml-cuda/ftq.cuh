@@ -97,6 +97,9 @@ void ggml_cuda_ftq_dequant_f16(ggml_backend_cuda_context & ctx, const ggml_tenso
 // dequantizes all matrices of src0 into a contiguous F32 [K, N, ne02, ne03] tensor
 void ggml_cuda_ftq_dequant_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, float * dst);
 
+// packs a strided/overlapping F32 tensor into a contiguous F32 buffer (e.g. when nb[1] < K*sizeof(float) for cuBLAS)
+void ggml_cuda_ftq_pack_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src, float * dst);
+
 // drops the cached FTQ views of the device memory [ptr, ptr + size)
 void ggml_cuda_ftq_evict(int device, const void * ptr, size_t size);
 

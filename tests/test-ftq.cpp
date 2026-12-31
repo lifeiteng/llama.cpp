@@ -1809,6 +1809,117 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
             TEST_ASSERT(std::isfinite(err) && err < 5e-3, "%s rel_err=%.3e", label, err);
             printf("  [PASS] %s rel_err=%.3e\n", label, err);
         }
+
+        // H16 regression: plain F32 weights with 8-byte-aligned overlapping src1 (nb1=520, stride=130)
+        // must remain on the F32 MMF path rather than falling back to cuBLAS with ldb=130 < K=256.
+        {
+            const int64_t B = 8;
+            const size_t nb1 = 520u;
+            const size_t stride_f = nb1 / sizeof(float);
+            std::mt19937 rng(9580u);
+            std::vector<float> w_f32((size_t) K * (size_t) N);
+            fill_rand(w_f32, rng);
+            std::vector<float> x_raw((size_t) (B - 1) * stride_f + (size_t) K);
+            fill_rand(x_raw, rng);
+            std::vector<float> ref((size_t) N * (size_t) B, 0.0f);
+            for (int64_t b = 0; b < B; ++b) {
+                const float * x_col = x_raw.data() + (size_t) b * stride_f;
+                for (int64_t n = 0; n < N; ++n) {
+                    const float * w_row = w_f32.data() + (size_t) n * (size_t) K;
+                    double acc = 0.0;
+                    for (int64_t k = 0; k < K; ++k) {
+                        acc += (double) w_row[k] * (double) x_col[k];
+                    }
+                    ref[(size_t) b * (size_t) N + (size_t) n] = (float) acc;
+                }
+            }
+            char label[256];
+            snprintf(label, sizeof(label), "%-8s DEFAULT(f32_overlap_nb1_520) B=%" PRId64, br.name, B);
+            ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+            ggml_context * ctx_w = ggml_init(ip);
+            ggml_context * ctx   = ggml_init(ip);
+            ggml_tensor * tw      = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, K, N);
+            ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
+            ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_tensor_set(tw, w_f32.data(), 0, w_f32.size() * sizeof(float));
+            ggml_tensor * tx_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) x_raw.size());
+            ggml_tensor * tx      = ggml_view_2d(ctx, tx_base, K, B, nb1, 0);
+            ggml_tensor * mm      = ggml_mul_mat(ctx, tw, tx);
+            TEST_ASSERT(ggml_backend_supports_op(br.backend, mm), "%s unsupported", label);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+            ggml_backend_tensor_set(tx_base, x_raw.data(), 0, x_raw.size() * sizeof(float));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, mm);
+            TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s compute", label);
+            std::vector<float> out(ref.size());
+            ggml_backend_tensor_get(mm, out.data(), 0, out.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+            ggml_backend_buffer_free(buf_w);
+            ggml_free(ctx);
+            ggml_free(ctx_w);
+            double err = rel_err(out.data(), ref.data(), ref.size());
+            TEST_ASSERT(std::isfinite(err) && err < 1e-4, "%s rel_err=%.3e", label, err);
+            printf("  [PASS] %s rel_err=%.3e\n", label, err);
+        }
+
+        // H17 regression: strict-F32 FTQ Dense with overlapping src1 (nb1 < K*sizeof(float))
+        // must pack src1 contiguously before calling cuBLAS instead of passing ldb < K.
+        for (int h17_mode = 0; h17_mode < 3; ++h17_mode) {
+            const bool is_rowtile = (h17_mode == 2);
+            const int64_t B       = (h17_mode == 0) ? 8 : (h17_mode == 1) ? 160 : 1;
+            const size_t nb1      = (h17_mode == 2) ? 0u : 512u;
+            const size_t stride_f = nb1 / sizeof(float);
+            const char * tag      = (h17_mode == 2) ? "rowtile_b1_nb1_0" : "ftq_overlap_nb1_512";
+
+            ftq_case rc;
+            rc.name    = tag;
+            rc.K       = K;
+            rc.N       = N;
+            rc.n_exp   = 1;
+            rc.rate_q3 = FTQ_BPW_8_000;
+            rc.flags   = is_rowtile ? FTQ_FLAG_ROW_TILE : 0u;
+            TEST_ASSERT(ftq_case_fill_synthetic(rc, 9590u + (uint32_t) h17_mode), "%s fixture", tag);
+
+            std::mt19937 rng(9595u + (uint32_t) h17_mode);
+            std::vector<float> x_raw((size_t) (B - 1) * stride_f + (size_t) K);
+            fill_rand(x_raw, rng);
+            std::vector<float> ref((size_t) N * (size_t) B), w_scratch;
+            ftq_tensor t{};
+            TEST_ASSERT(ftq_case_view(rc, 0, t), "%s view", tag);
+            for (int64_t b = 0; b < B; ++b) {
+                TEST_ASSERT(ftq_ref_gemv_mat(t, x_raw.data() + (size_t) b * stride_f,
+                                             ref.data() + (size_t) b * (size_t) N, w_scratch),
+                            "%s ref", tag);
+            }
+            char label[256];
+            snprintf(label, sizeof(label), "%-8s PREC_F32(%s) B=%" PRId64, br.name, tag, B);
+            ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+            ggml_context * ctx_w = ggml_init(ip);
+            ggml_context * ctx   = ggml_init(ip);
+            ggml_tensor * tw      = ftq_new_tensor(ctx_w, rc);
+            ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
+            ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_tensor_set(tw, rc.data.data(), 0, rc.data.size());
+            ggml_tensor * tx_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) x_raw.size());
+            ggml_tensor * tx      = ggml_view_2d(ctx, tx_base, K, B, nb1, 0);
+            ggml_tensor * mm      = ggml_mul_mat(ctx, tw, tx);
+            TEST_ASSERT(ggml_prec_set_src(mm, GGML_PREC_F32, 1), "%s prec_set_src", label);
+            TEST_ASSERT(ggml_backend_supports_op(br.backend, mm), "%s unsupported", label);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+            ggml_backend_tensor_set(tx_base, x_raw.data(), 0, x_raw.size() * sizeof(float));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, mm);
+            TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s compute", label);
+            std::vector<float> out(ref.size());
+            ggml_backend_tensor_get(mm, out.data(), 0, out.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+            ggml_backend_buffer_free(buf_w);
+            ggml_free(ctx);
+            ggml_free(ctx_w);
+            double err = rel_err(out.data(), ref.data(), ref.size());
+            TEST_ASSERT(std::isfinite(err) && err < 1e-4, "%s rel_err=%.3e", label, err);
+            printf("  [PASS] %s rel_err=%.3e\n", label, err);
+        }
     }
     return true;
 }
