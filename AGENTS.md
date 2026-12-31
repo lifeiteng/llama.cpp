@@ -9,6 +9,13 @@ AI-generated code is allowed. The user is 100% responsible for every line, howev
 - For operator changes, reproduce the regression first and add a cold positive control plus 100 warm calls. Vary table size at fixed row count and expert count at fixed top-k. Test changed IDs, graph rebuild, writes, destruction and same-address reuse. Use work counts for deterministic checks and report timings separately.
 - Run `python3 ../FTQ/tests/check_hot_paths.py .`. Build `test-ftq` with `-DLLAMA_BUILD_TESTS=ON -DGGML_FTQ=ON -DGGML_FTQ_USE_PACKAGE=OFF -DFTQ_TEST_COUNTERS=ON` against the sibling FTQ source. Run `ctest --test-dir build/work -R '^test-ftq(-work)?$' --no-tests=error --output-on-failure` for a build in `build/work`.
 - Run `bin/test-ftq --subtest-device-work` for 100 resident GPU calls with graph rebuild. For Vulkan enable `GGML_VULKAN` and `GGML_VK_FTQ_TEST_HOST` and run `bin/test-ftq --subtest-host-cache` from the build directory. Report unavailable devices separately. Keep CI pinned to a tested FTQ revision and counters off for release benchmarks.
+- Keep all four FTQ backends in sync - CPU (`ggml/src/ggml-cpu/ftq.cpp`), Metal (`ggml/src/ggml-metal/ggml-metal-ftq.mm`), CUDA (`ggml/src/ggml-cuda/ftq.cu` + `fusion.cu`), and Vulkan (`ggml/src/ggml-vulkan/ggml-vulkan-ftq.cpp`):
+  - Ops: `GGML_OP_MUL_MAT`, `GGML_OP_MUL_MAT_ID`, and `GGML_OP_GET_ROWS` (including `FTQ_FLAG_ROW_TILE`, `FTQ_FLAG_ROT_OUT_128` decode fallback, and `FTQ_FLAG_VAR_RATE`).
+  - Precision: `GGML_PREC_F32` via `FTQ_PREC_F32` (on CUDA F32 fallback disable cuBLAS default TF32 with `CUBLAS_DEFAULT_MATH`), `FTQ_PREC_ALLOW_FP16`, `FTQ_PREC_ALLOW_W8A8` with env toggle, and explicit `GGML_PREC_BF16` contract.
+  - GPU epilogue/MoE fusions (Metal, CUDA, Vulkan): every `FTQ_GLU_*` op (including `FTQ_GLU_SITU`), `MM+ADD`, `MM_ID+ADD_ID`, `DUAL_GLU` (with interior-bias alias guard), `PACKED_GLU`, `EXT_UP_GLU`, and `MOE_WEIGHTED_REDUCE` (including interleaved `VIEW`+`ADD` DFS orders).
+- Run `python3 ../FTQ/tests/check_llama_parity.py .` alongside `python3 ../FTQ/tests/check_hot_paths.py .`; both must exit 0.
+- `tests/test-ftq.cpp` must assert zero GPU `[SKIP]` results for `GET_ROWS`, verify `GGML_PREC_F32` accuracy across small/medium/large batch sizes (`B=1/40/160`), and assert `fused=1` on supported GPU fusion cases. Never count a skipped device or silent `fused=0` fallback as passing.
+- `CLAUDE.md` is a symlink to `AGENTS.md`. Update only `AGENTS.md`.
 
 ## Upstream guidance
 

@@ -41,6 +41,11 @@ jobs:
           ref: ${{ env.FTQ_REV }}
           path: FTQ
       - run: python3 FTQ/tests/check_hot_paths.py llama.cpp
+      - name: Check FTQ API parity across llama.cpp backends
+        run: |
+          if [ -f FTQ/tests/check_llama_parity.py ]; then
+            python3 FTQ/tests/check_llama_parity.py llama.cpp
+          fi
       - if: matrix.backend == 'vulkan'
         run: |
           sudo apt-get update
