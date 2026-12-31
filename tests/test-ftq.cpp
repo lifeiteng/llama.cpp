@@ -954,6 +954,7 @@ static bool test_gpu_f32_prec_contract(const backend_run & br, const ftq_case & 
         ggml_tensor * tx     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, B);
         ggml_tensor * gate   = ggml_mul_mat(ctx, tw, tx);
         ggml_tensor * pre_mm = ggml_mul_mat(ctx, tw, tx);
+        ggml_set_output(pre_mm);
         const bool set_ok = ggml_prec_set_src(pre_mm, GGML_PREC_F32, 1);
         GGML_ASSERT(set_ok);
         ggml_tensor * vw   = ggml_view_2d(ctx, pre_mm, N, B, pre_mm->nb[1], 0);
@@ -962,16 +963,31 @@ static bool test_gpu_f32_prec_contract(const backend_run & br, const ftq_case & 
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
         ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
         ggml_cgraph * gf = ggml_new_graph(ctx);
-        ggml_build_forward_expand(gf, pre_mm);
         ggml_build_forward_expand(gf, glu);
+        // Verify exact CUDA Pattern 3d node order: gate, pre_mm, VIEW, CONT, GLU.
+        int n_found = ggml_graph_n_nodes(gf);
+        bool order_ok = false;
+        for (int ni = 0; ni + 4 < n_found; ++ni) {
+            if (ggml_graph_node(gf, ni) == gate &&
+                ggml_graph_node(gf, ni + 1) == pre_mm &&
+                ggml_graph_node(gf, ni + 2) == vw &&
+                ggml_graph_node(gf, ni + 3) == c_up &&
+                ggml_graph_node(gf, ni + 4) == glu) {
+                order_ok = true;
+                break;
+            }
+        }
+        TEST_ASSERT(order_ok, "%s: expected Pattern 3d order (gate, pre_mm, VIEW, CONT, GLU)", label);
         TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s: compute failed", label);
         std::vector<float> pre_out(ref_pre.size()), glu_out(ref_glu.size());
         ggml_backend_tensor_get(pre_mm, pre_out.data(), 0, pre_out.size() * sizeof(float));
         ggml_backend_tensor_get(glu, glu_out.data(), 0, glu_out.size() * sizeof(float));
         ggml_backend_buffer_free(buf); ggml_backend_buffer_free(buf_w); ggml_free(ctx); ggml_free(ctx_w);
         double e_pre = rel_err(pre_out.data(), ref_pre.data(), ref_pre.size());
+        double e_glu = rel_err(glu_out.data(), ref_glu.data(), ref_glu.size());
         TEST_ASSERT(std::isfinite(e_pre) && e_pre < 1e-4, "%s: pre_mm rel_err=%.3e", label, e_pre);
-        printf("  [PASS] %s pre_mm_rel_err=%.3e\n", label, e_pre);
+        TEST_ASSERT(std::isfinite(e_glu) && e_glu < 1e-3, "%s: glu rel_err=%.3e", label, e_glu);
+        printf("  [PASS] %s pre_mm_rel_err=%.3e glu_rel_err=%.3e\n", label, e_pre, e_glu);
     }
     return true;
 }
@@ -1699,6 +1715,49 @@ static bool test_get_rows(const backend_run & br, const ftq_case & c, bool resid
         return false;
     }
     printf("  [PASS] %s rel_err = %.2e\n", label, err);
+
+    // Unaligned byte-offset (+1 byte) ID view check (B4 regression) on CPU/Metal/CUDA.
+    if (resident && iterations >= 1 && c.n_exp == 1 && std::strncmp(br.name, "Vulkan", 6) != 0) {
+        const std::vector<int32_t> u_rows = { -1, 0, (int32_t) c.N - 1, (int32_t) c.N };
+        const int64_t nu = (int64_t) u_rows.size();
+        std::vector<float> u_ref(c.K * nu, 0.0f);
+        ftq_tensor t{};
+        TEST_ASSERT(ftq_case_view(c, 0, t), "unaligned view");
+        std::vector<float> W(c.N * c.K);
+        TEST_ASSERT(test_ftq_decode_f32(&t, W.data(), c.K * sizeof(float)) == FTQ_OK, "unaligned ref decode");
+        for (int64_t i = 0; i < nu; ++i) {
+            if (u_rows[i] >= 0 && u_rows[i] < (int32_t) c.N) {
+                memcpy(u_ref.data() + i * c.K, W.data() + u_rows[i] * c.K, c.K * sizeof(float));
+            }
+        }
+        std::vector<uint8_t> raw_ids((size_t) (nu + 1) * sizeof(int32_t), 0x5au);
+        memcpy(raw_ids.data() + 1, u_rows.data(), (size_t) nu * sizeof(int32_t));
+        ggml_init_params ip = { ggml_tensor_overhead() * 12 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx_w = ggml_init(ip);
+        ggml_context * ctx   = ggml_init(ip);
+        ggml_tensor * tw2 = ftq_new_tensor(ctx_w, c);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(tw2, c.data.data(), 0, c.data.size());
+        ggml_tensor * tid_base = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nu + 1);
+        ggml_tensor * tid_unaligned = ggml_view_1d(ctx, tid_base, nu, 1);
+        ggml_tensor * gr_u = ggml_get_rows(ctx, tw2, tid_unaligned);
+        if (ggml_backend_supports_op(br.backend, gr_u)) {
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+            ggml_backend_tensor_set(tid_base, raw_ids.data(), 0, raw_ids.size());
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, gr_u);
+            TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s unaligned GET_ROWS compute", br.name);
+            std::vector<float> out_u(u_ref.size());
+            ggml_backend_tensor_get(gr_u, out_u.data(), 0, out_u.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+            double ue = rel_err(out_u.data(), u_ref.data(), u_ref.size());
+            TEST_ASSERT(std::isfinite(ue) && ue < 1e-6, "%s unaligned GET_ROWS rel_err=%.3e", br.name, ue);
+        }
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx);
+        ggml_free(ctx_w);
+    }
     return true;
 }
 
