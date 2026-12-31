@@ -98,6 +98,46 @@ static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, c
     }
 }
 
+template <typename T>
+static __global__ void pack_4d_contiguous_kernel(
+        const char * __restrict__ src,
+        T          * __restrict__ dst,
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t total,
+        size_t  nb0, size_t  nb1, size_t  nb2, size_t  nb3) {
+    const int64_t ne01   = ne0 * ne1;
+    const int64_t ne012  = ne01 * ne2;
+    const int64_t stride = (int64_t) gridDim.x * (int64_t) blockDim.x;
+    for (int64_t idx = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const int64_t i3  = idx / ne012;
+        const int64_t rem = idx - i3 * ne012;
+        const int64_t i2  = rem / ne01;
+        const int64_t r2  = rem - i2 * ne01;
+        const int64_t i1  = r2 / ne0;
+        const int64_t i0  = r2 - i1 * ne0;
+        const char * p = src + (size_t) i3 * nb3 + (size_t) i2 * nb2 + (size_t) i1 * nb1 + (size_t) i0 * nb0;
+        T val;
+        memcpy(&val, p, sizeof(T));
+        dst[idx] = val;
+    }
+}
+
+template <typename T>
+static void ggml_cuda_pack_4d_contiguous(const ggml_tensor * src, T * dst, cudaStream_t stream) {
+    const int64_t total = ggml_nelements(src);
+    if (total <= 0) {
+        return;
+    }
+    const unsigned block = 256u;
+    const unsigned grid  = (unsigned) std::min<int64_t>((total + (int64_t) block - 1) / (int64_t) block, 65535);
+    pack_4d_contiguous_kernel<T><<<grid, block, 0, stream>>>(
+        (const char *) src->data, dst,
+        src->ne[0], src->ne[1], src->ne[2], total,
+        src->nb[0], src->nb[1], src->nb[2], src->nb[3]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // returns true if the GEMM applied the weight scale of dst
 template<ggml_type compute_type>
 static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -139,7 +179,17 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
 
     if (src0->type == compute_type) {
-        src0_ptr = (const cuda_t *) src0->data;
+        if (s01 < ne00 || (nb01 % src0_ts) != 0 || (nb02 % src0_ts) != 0 || (nb03 % src0_ts) != 0) {
+            src0_alloc.alloc(ggml_nelements(src0));
+            ggml_cuda_pack_4d_contiguous<cuda_t>(src0, src0_alloc.get(), main_stream);
+            s01 = ne00;
+            s02 = ne01 * s01;
+            s03 = ne02 * s02;
+            is_src0_cont_2 = true;
+            src0_ptr = src0_alloc.get();
+        } else {
+            src0_ptr = (const cuda_t *) src0->data;
+        }
     } else {
         src0_alloc.alloc(ggml_nelements(src0));
 
@@ -164,7 +214,17 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     }
 
     if (src1->type == compute_type) {
-        src1_ptr = (const cuda_t *) src1->data;
+        if (s11 < ne10 || (nb11 % src1_ts) != 0 || (nb12 % src1_ts) != 0 || (nb13 % src1_ts) != 0) {
+            src1_alloc.alloc(ggml_nelements(src1));
+            ggml_cuda_pack_4d_contiguous<cuda_t>(src1, src1_alloc.get(), main_stream);
+            s11 = ne10;
+            s12 = ne11 * s11;
+            s13 = ne12 * s12;
+            is_src1_cont_2 = true;
+            src1_ptr = src1_alloc.get();
+        } else {
+            src1_ptr = (const cuda_t *) src1->data;
+        }
     } else {
         src1_alloc.alloc(ggml_nelements(src1));
 

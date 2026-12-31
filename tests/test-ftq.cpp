@@ -1810,9 +1810,10 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
             printf("  [PASS] %s rel_err=%.3e\n", label, err);
         }
 
-        // H16 regression: plain F32 weights with 8-byte-aligned overlapping src1 (nb1=520, stride=130)
-        // must remain on the F32 MMF path rather than falling back to cuBLAS with ldb=130 < K=256.
-        {
+        // H16/H18 regression: plain F32 weights with 8-byte-aligned overlapping src1 (nb1=520, stride=130)
+        // under both DEFAULT (MMF on Ampere+) and PREC_F32_ACC (cuBLAS fallback; must pack when ldb < K).
+        for (int h16_prec = 0; h16_prec < 2; ++h16_prec) {
+            const bool strict_acc = (h16_prec == 1);
             const int64_t B = 8;
             const size_t nb1 = 520u;
             const size_t stride_f = nb1 / sizeof(float);
@@ -1834,7 +1835,8 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
                 }
             }
             char label[256];
-            snprintf(label, sizeof(label), "%-8s DEFAULT(f32_overlap_nb1_520) B=%" PRId64, br.name, B);
+            snprintf(label, sizeof(label), "%-8s %s(f32_overlap_nb1_520) B=%" PRId64,
+                     br.name, strict_acc ? "PREC_F32_ACC" : "DEFAULT", B);
             ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
             ggml_context * ctx_w = ggml_init(ip);
             ggml_context * ctx   = ggml_init(ip);
@@ -1845,6 +1847,9 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
             ggml_tensor * tx_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) x_raw.size());
             ggml_tensor * tx      = ggml_view_2d(ctx, tx_base, K, B, nb1, 0);
             ggml_tensor * mm      = ggml_mul_mat(ctx, tw, tx);
+            if (strict_acc) {
+                TEST_ASSERT(ggml_prec_set_acc(mm, GGML_PREC_F32), "%s prec_set_acc", label);
+            }
             TEST_ASSERT(ggml_backend_supports_op(br.backend, mm), "%s unsupported", label);
             ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
             ggml_backend_tensor_set(tx_base, x_raw.data(), 0, x_raw.size() * sizeof(float));
@@ -1858,7 +1863,8 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
             ggml_free(ctx);
             ggml_free(ctx_w);
             double err = rel_err(out.data(), ref.data(), ref.size());
-            TEST_ASSERT(std::isfinite(err) && err < 5e-3, "%s rel_err=%.3e", label, err);
+            const double tol = strict_acc ? 1e-4 : 5e-3;
+            TEST_ASSERT(std::isfinite(err) && err < tol, "%s rel_err=%.3e", label, err);
             printf("  [PASS] %s rel_err=%.3e\n", label, err);
         }
 

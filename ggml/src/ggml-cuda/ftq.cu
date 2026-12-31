@@ -1687,43 +1687,6 @@ void ggml_cuda_ftq_dequant_f32(ggml_backend_cuda_context & ctx, const ggml_tenso
     }
 }
 
-static __global__ void ftq_pack_f32_4d_kernel(
-        const char * __restrict__ src,
-        float      * __restrict__ dst,
-        int64_t ne0, int64_t ne1, int64_t ne2, int64_t total,
-        size_t  nb0, size_t  nb1, size_t  nb2, size_t  nb3) {
-    const int64_t ne01  = ne0 * ne1;
-    const int64_t ne012 = ne01 * ne2;
-    const int64_t stride = (int64_t) gridDim.x * (int64_t) blockDim.x;
-    for (int64_t idx = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
-         idx < total;
-         idx += stride) {
-        const int64_t i3  = idx / ne012;
-        const int64_t rem = idx - i3 * ne012;
-        const int64_t i2  = rem / ne01;
-        const int64_t r2  = rem - i2 * ne01;
-        const int64_t i1  = r2 / ne0;
-        const int64_t i0  = r2 - i1 * ne0;
-        const char * p = src + (size_t) i3 * nb3 + (size_t) i2 * nb2 + (size_t) i1 * nb1 + (size_t) i0 * nb0;
-        dst[idx] = *(const float *) p;
-    }
-}
-
-void ggml_cuda_ftq_pack_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src, float * dst) {
-    GGML_ASSERT(src->type == GGML_TYPE_F32);
-    const int64_t total = ggml_nelements(src);
-    if (total <= 0) {
-        return;
-    }
-    const unsigned block = 256u;
-    const unsigned grid  = (unsigned) std::min<int64_t>((total + (int64_t) block - 1) / (int64_t) block, 65535);
-    ftq_pack_f32_4d_kernel<<<grid, block, 0, ctx.stream()>>>(
-        (const char *) src->data, dst,
-        src->ne[0], src->ne[1], src->ne[2], total,
-        src->nb[0], src->nb[1], src->nb[2], src->nb[3]);
-    CUDA_CHECK(cudaGetLastError());
-}
-
 void ggml_cuda_ftq_evict(int device, const void * ptr, size_t size) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || size == 0) {
         return;
