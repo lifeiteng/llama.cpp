@@ -2063,6 +2063,29 @@ static void ggml_cuda_mul_mat_ftq(ggml_backend_cuda_context & ctx, ggml_tensor *
         return;
     }
 
+    if (!ggml_cuda_ftq_allow_fp16(dst)) {
+        ggml_cuda_pool_alloc<float> w32_alloc(ctx.pool(), ggml_nelements(src0));
+        ggml_cuda_ftq_dequant_f32(ctx, src0, w32_alloc.get());
+
+        ggml_tensor w32 = *src0;
+        w32.type     = GGML_TYPE_F32;
+        w32.nb[0]    = sizeof(float);
+        w32.nb[1]    = w32.nb[0]*w32.ne[0];
+        w32.nb[2]    = w32.nb[1]*w32.ne[1];
+        w32.nb[3]    = w32.nb[2]*w32.ne[2];
+        w32.data     = w32_alloc.get();
+        w32.view_src = nullptr;
+        w32.extra    = nullptr;
+
+        ggml_tensor dst_w32 = *dst;
+        dst_w32.src[0] = &w32;
+        cublasHandle_t cublas_h = ctx.cublas_handle();
+        CUBLAS_CHECK(cublasSetMathMode(cublas_h, CUBLAS_DEFAULT_MATH));
+        ggml_cuda_op_mul_mat(ctx, &dst_w32);
+        CUBLAS_CHECK(cublasSetMathMode(cublas_h, CUBLAS_TF32_TENSOR_OP_MATH));
+        return;
+    }
+
     ggml_cuda_pool_alloc<half> w16_alloc(ctx.pool(), ggml_nelements(src0));
     ggml_cuda_ftq_dequant_f16(ctx, src0, w16_alloc.get());
 
@@ -2098,6 +2121,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_repeat_back(ctx, dst);
             break;
         case GGML_OP_GET_ROWS:
+#ifdef GGML_USE_FTQ
+            if (dst->src[0]->type == GGML_TYPE_FTQ) {
+                ggml_cuda_ftq_get_rows(ctx, dst);
+                break;
+            }
+#endif
             ggml_cuda_op_get_rows(ctx, dst);
             break;
         case GGML_OP_GET_ROWS_BACK:
@@ -2636,7 +2665,7 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
 #ifdef GGML_USE_FTQ
         // Only disable CUDA graphs if an FTQ node cannot hit the async pre-cached WEIGHTS path
-        if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0]->type == GGML_TYPE_FTQ) {
+        if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_GET_ROWS) && node->src[0]->type == GGML_TYPE_FTQ) {
             if (!ggml_cuda_ftq_node_graph_safe(node)) {
                 use_cuda_graph = false;
                 if (ggml_cuda_graph_debug_enabled()) {

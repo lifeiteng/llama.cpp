@@ -1,4 +1,5 @@
 #include "ftq.cuh"
+#include "getrows.cuh"
 #include "mm.cuh"
 
 #ifdef GGML_USE_FTQ
@@ -40,6 +41,7 @@ struct ggml_cuda_ftq_state {
         int64_t        cols = 0;
         int64_t        rows = 0;
         uint32_t       caps = 0;
+        uint32_t       flags = 0;
     };
     struct cached_moe_table {
         ftq_moe_table_ptr table;
@@ -138,7 +140,7 @@ static ggml_cuda_ftq_state::cached_tensor ggml_cuda_ftq_get_tensor(
     ggml_cuda_ftq_check(ftq_weight_get_info(raw, &winfo), "ftq_weight_get_info");
 
     ftq_weight_ptr w(raw, ftq_weight_destroy);
-    const ggml_cuda_ftq_state::cached_tensor entry = { w, expected_cols, expected_rows, winfo.caps };
+    const ggml_cuda_ftq_state::cached_tensor entry = { w, expected_cols, expected_rows, winfo.caps, lay.fmt.flags };
     if (cache) {
         st.tensors[key] = entry;
     }
@@ -150,11 +152,36 @@ bool ggml_cuda_ftq_supports_op(const ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
 
+    if (!src0 || !src1 || src0->type != GGML_TYPE_FTQ) {
+        return false;
+    }
+
+    if (src0->nb[1] != 0 || src0->nb[2] < 64) {
+        return false;
+    }
+
+    if (src0->ne[3] != 1 && src0->nb[3] != (size_t) src0->ne[2] * src0->nb[2]) {
+        return false;
+    }
+
+    if (op->op == GGML_OP_GET_ROWS) {
+        return op->type == GGML_TYPE_F32 &&
+               src1->type == GGML_TYPE_I32 &&
+               src1->nb[0] == sizeof(int32_t) &&
+               (src1->nb[1] & 3u) == 0u &&
+               (src1->nb[2] & 3u) == 0u &&
+               op->nb[0] == sizeof(float) &&
+               (op->nb[1] & 3u) == 0u &&
+               (op->nb[2] & 3u) == 0u &&
+               (op->nb[3] & 3u) == 0u &&
+               op->nb[1] >= (size_t) src0->ne[0] * sizeof(float);
+    }
+
     if (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) {
         return false;
     }
 
-    if (src0->type != GGML_TYPE_FTQ || src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+    if (src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
         return false;
     }
 
@@ -167,22 +194,99 @@ bool ggml_cuda_ftq_supports_op(const ggml_tensor * op) {
     }
 
     const enum ggml_prec prec_src1 = ggml_prec_get_src(op, 1);
-    if (prec_src1 == GGML_PREC_F32 || prec_src1 == GGML_PREC_BF16) {
+    if (prec_src1 == GGML_PREC_BF16) {
         return false;
     }
 
     if (op->op == GGML_OP_MUL_MAT_ID) {
         const ggml_tensor * ids = op->src[2];
-        if (!ids || ids->type != GGML_TYPE_I32) {
+        if (!ids || ids->type != GGML_TYPE_I32 || src0->ne[3] != 1) {
             return false;
         }
     }
 
-    if (src0->nb[1] != 0 || src0->nb[2] < 64) {
-        return false;
+    return true;
+}
+
+void ggml_cuda_ftq_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    GGML_ASSERT(src0->type == GGML_TYPE_FTQ && src1->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32);
+
+    const int64_t K      = src0->ne[0];
+    const int64_t N      = src0->ne[1];
+    const int64_t ne02   = src0->ne[2];
+    const int64_t ne03   = src0->ne[3];
+    const int64_t n_mats = ne02 * ne03;
+    const size_t  blob   = src0->nb[2];
+
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne11 = src1->ne[1];
+    const int64_t ne12 = src1->ne[2];
+    if (ne10 == 0 || ne11 == 0 || ne12 == 0) {
+        return;
     }
 
-    return src0->ne[3] == 1 || src0->nb[3] == (size_t) src0->ne[2] * src0->nb[2];
+    const int64_t r2 = std::max<int64_t>(ne11 / ne02, 1);
+    const int64_t r3 = std::max<int64_t>(ne12 / ne03, 1);
+    const bool cache = ggml_cuda_ftq_cacheable(src0);
+
+    std::vector<ggml_cuda_ftq_state::cached_tensor> w_mats;
+    w_mats.reserve((size_t) n_mats);
+    ftq_ctx * fctx = nullptr;
+    bool any_rot_out_non_tile = false;
+    for (int64_t i03 = 0; i03 < ne03; ++i03) {
+        for (int64_t i02 = 0; i02 < ne02; ++i02) {
+            const void * d_blob = (const char *) src0->data + (size_t) i02 * src0->nb[2] + (size_t) i03 * src0->nb[3];
+            auto w = ggml_cuda_ftq_get_tensor(ctx, d_blob, blob, K, N, cache, &fctx);
+            if ((w.flags & FTQ_FLAG_ROW_TILE) == 0u && (w.flags & FTQ_FLAG_ROT_OUT_128) != 0u) {
+                any_rot_out_non_tile = true;
+            }
+            w_mats.push_back(std::move(w));
+        }
+    }
+
+    const bool aligned_ok = (((uintptr_t) src1->data & 3u) == 0u) && (((uintptr_t) dst->data & 3u) == 0u);
+    if (!any_rot_out_non_tile && aligned_ok && ne10 <= UINT32_MAX) {
+        const ftq_cmd cmd = ftq_cmd_cuda(ctx.stream(), ftq_buf_null(), FTQ_CMD_DEFAULT);
+        const uint64_t ids_span = (uint64_t) ne10 * sizeof(int32_t);
+        const uint64_t dst_span = (uint64_t) (ne10 - 1) * dst->nb[1] + (uint64_t) K * sizeof(float);
+        for (int64_t i12 = 0; i12 < ne12; ++i12) {
+            const int64_t i03 = i12 / r3;
+            for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                const int64_t i02 = i11 / r2;
+                const char * p_ids = (const char *) src1->data + (size_t) i11 * src1->nb[1] + (size_t) i12 * src1->nb[2];
+                char       * p_dst = (char *)       dst->data  + (size_t) i11 * dst->nb[2]  + (size_t) i12 * dst->nb[3];
+
+                ftq_get_rows_op gop;
+                ftq_get_rows_op_init(&gop);
+                gop.row_ids              = ftq_buf_ptr(p_ids, ids_span);
+                gop.n_rows               = (uint32_t) ne10;
+                gop.dst                  = ftq_buf_ptr(p_dst, dst_span);
+                gop.dst_row_stride_bytes = (uint64_t) dst->nb[1];
+                gop.dst_dtype            = FTQ_DTYPE_F32;
+                gop.flags                = FTQ_GET_ROWS_DEFAULT;
+
+                ggml_cuda_ftq_check(
+                    ftq_get_rows(fctx, &cmd, w_mats[(size_t) (i03 * ne02 + i02)].weight.get(), &gop),
+                    "ftq_get_rows");
+            }
+        }
+        return;
+    }
+
+    // Fallback for ROT_OUT_128 non-row-tile weights or unaligned pointers: decode to F32 and gather.
+    ggml_cuda_pool_alloc<float> w32_alloc(ctx.pool(), (size_t) K * (size_t) N * (size_t) n_mats);
+    ggml_cuda_ftq_dequant_f32(ctx, src0, w32_alloc.get());
+    const size_t nb01 = (size_t) K * sizeof(float);
+    const size_t nb02 = nb01 * (size_t) N;
+    const size_t nb03 = nb02 * (size_t) ne02;
+    get_rows_cuda(
+        w32_alloc.get(), GGML_TYPE_F32, (const int32_t *) src1->data, dst->data, GGML_TYPE_F32,
+        K, nb01, nb02, nb03,
+        ne10, ne11, ne12, src1->nb[0], src1->nb[1], src1->nb[2],
+        dst->nb[1], dst->nb[2], dst->nb[3],
+        ctx.stream());
 }
 
 static ggml_cuda_ftq_state::cached_moe_table ggml_cuda_ftq_get_moe_table(
@@ -294,20 +398,26 @@ static bool ggml_cuda_ftq_w8a8_enabled() {
     return enabled;
 }
 
+bool ggml_cuda_ftq_allow_fp16(const ggml_tensor * mm) {
+    const enum ggml_prec prec_acc  = ggml_prec_get_acc(mm);
+    const enum ggml_prec prec_src1 = ggml_prec_get_src(mm, 1);
+    return prec_acc  != GGML_PREC_F32 && prec_acc  != GGML_PREC_BF16 &&
+           prec_src1 != GGML_PREC_F32 && prec_src1 != GGML_PREC_BF16;
+}
+
 static bool ggml_cuda_ftq_prec_acc_ok(const ggml_tensor * t) {
     const enum ggml_prec prec_acc = ggml_prec_get_acc(t);
     return prec_acc != GGML_PREC_F32 && prec_acc != GGML_PREC_BF16;
 }
 
 static bool ggml_cuda_ftq_w8a8_allowed(const ggml_tensor * mm) {
-    return ggml_prec_get_src(mm, 1) != GGML_PREC_F16 && ggml_cuda_ftq_w8a8_enabled();
+    return ggml_cuda_ftq_allow_fp16(mm) && ggml_prec_get_src(mm, 1) != GGML_PREC_F16 && ggml_cuda_ftq_w8a8_enabled();
 }
 
-// ggml_cuda_ftq_supports_op already rejects prec_src1 == F32/BF16, so FP16 MMA is always allowed
-// for supported ops; GGML_PREC_F16 explicitly disables W8A8 quantization.
 static uint32_t ggml_cuda_ftq_prec_flags(const ggml_tensor * mm, bool allow_w8a8) {
-    const enum ggml_prec prec_src1 = ggml_prec_get_src(mm, 1);
-    GGML_ASSERT(prec_src1 != GGML_PREC_F32 && prec_src1 != GGML_PREC_BF16);
+    if (!ggml_cuda_ftq_allow_fp16(mm)) {
+        return FTQ_PREC_F32;
+    }
     const bool use_w8a8 = allow_w8a8 && ggml_cuda_ftq_w8a8_allowed(mm);
     return FTQ_PREC_ALLOW_FP16 | (use_w8a8 ? FTQ_PREC_ALLOW_W8A8 : 0u);
 }
@@ -317,15 +427,13 @@ bool ggml_cuda_ftq_mul_mat_vec(ggml_backend_cuda_context & ctx, const ggml_tenso
 
     // - FP16 MMA (5.5-8.0 bpw) uses fused kernel for M <= 128, falls back to decode_f16 + cuBLAS for M > 128;
     // - W8A8 MMA (1.5-4.5 bpw) uses fused kernel for 32 <= M <= 256, falls back for larger batches.
+    // - F32 precision uses FTQ_PREC_F32 for M <= 128, falls back to decode_f32 + F32 matmul for M > 128.
     constexpr int64_t max_f16_fused_batch  = 128;
     constexpr int64_t min_w8a8_batch       = 32;
     constexpr int64_t max_w8a8_fused_batch = 256;
 
-    if (!ggml_cuda_ftq_prec_acc_ok(dst)) {
-        return false;
-    }
-
-    const bool w8a8_on = ggml_cuda_ftq_w8a8_allowed(dst);
+    const bool allow_fp16 = ggml_cuda_ftq_allow_fp16(dst);
+    const bool w8a8_on = allow_fp16 && ggml_cuda_ftq_w8a8_allowed(dst);
     const int64_t max_batch = w8a8_on ? std::max(max_f16_fused_batch, max_w8a8_fused_batch) : max_f16_fused_batch;
     const int64_t K = src0->ne[0];
     const int64_t N = src0->ne[1];
@@ -371,8 +479,11 @@ bool ggml_cuda_ftq_mul_mat_vec(ggml_backend_cuda_context & ctx, const ggml_tenso
 
 static constexpr int64_t FTQ_FUSED_MOE_MAX_TOKENS = 8;
 
-static bool ggml_cuda_ftq_moe_valid(const ggml_tensor * mm, int64_t max_tokens, bool require_cacheable) {
-    if (!mm || mm->op != GGML_OP_MUL_MAT_ID || !ggml_cuda_ftq_supports_op(mm) || !ggml_cuda_ftq_prec_acc_ok(mm)) {
+static bool ggml_cuda_ftq_moe_valid(const ggml_tensor * mm, int64_t max_tokens, bool require_cacheable, bool require_fp16_ok = true) {
+    if (!mm || mm->op != GGML_OP_MUL_MAT_ID || !ggml_cuda_ftq_supports_op(mm)) {
+        return false;
+    }
+    if (require_fp16_ok && !ggml_cuda_ftq_allow_fp16(mm)) {
         return false;
     }
 
@@ -427,7 +538,7 @@ static bool ggml_cuda_ftq_moe_valid(const ggml_tensor * mm, int64_t max_tokens, 
 }
 
 static bool ggml_cuda_ftq_dense_gemv_valid(const ggml_tensor * mm) {
-    if (!mm || mm->op != GGML_OP_MUL_MAT || !ggml_cuda_ftq_supports_op(mm) || !ggml_cuda_ftq_prec_acc_ok(mm)) {
+    if (!mm || mm->op != GGML_OP_MUL_MAT || !ggml_cuda_ftq_supports_op(mm) || !ggml_cuda_ftq_allow_fp16(mm)) {
         return false;
     }
     const ggml_tensor * src0 = mm->src[0];
@@ -470,7 +581,7 @@ static ftq_moe_routed_op ggml_cuda_ftq_make_moe_op(
 }
 
 bool ggml_cuda_ftq_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if (!ggml_cuda_ftq_moe_valid(dst, UINT32_MAX, false)) {
+    if (!ggml_cuda_ftq_moe_valid(dst, UINT32_MAX, false, false)) {
         return false;
     }
 
@@ -823,6 +934,11 @@ static __device__ __forceinline__ float ggml_cuda_ftq_apply_glu(
             u = fmaxf(fminf(u, lim), -lim);
             return (g / (1.0f + expf(-g))) * u;
         }
+        case FTQ_GLU_SITU: {
+            const float act = (alpha * tanhf(g / alpha)) * (1.0f / (1.0f + expf(-g)));
+            const float lin = (limit > 0.0f) ? (limit * tanhf(u / limit)) : u;
+            return act * lin;
+        }
         default:
             return u;
     }
@@ -895,7 +1011,7 @@ static bool ggml_cuda_ftq_resolve_packed_glu(
         if (ggml_cuda_ftq_dense_gemv_valid(mm)) {
             mm_ok = true;
         } else if (from_views &&
-                   ggml_cuda_ftq_supports_op(mm) && ggml_cuda_ftq_prec_acc_ok(mm) && ggml_cuda_ftq_cacheable(mm->src[0]) &&
+                   ggml_cuda_ftq_supports_op(mm) && ggml_cuda_ftq_allow_fp16(mm) && ggml_cuda_ftq_cacheable(mm->src[0]) &&
                    mm->data != nullptr && ggml_is_contiguous(mm) && mm->ne[1] > 1 && mm->ne[2] == 1 && mm->ne[3] == 1 &&
                    mm->src[0]->ne[2] == 1 && mm->src[0]->ne[3] == 1 &&
                    mm->src[1]->ne[2] == 1 && mm->src[1]->ne[3] == 1 &&
@@ -1052,7 +1168,7 @@ static bool ggml_cuda_ftq_resolve_ext_up_glu(
     if (!gate_mm || gate_mm->op != GGML_OP_MUL_MAT || !ext_up || !glu || glu->op != GGML_OP_GLU) {
         return false;
     }
-    if (!ggml_cuda_ftq_supports_op(gate_mm) || !ggml_cuda_ftq_prec_acc_ok(gate_mm) ||
+    if (!ggml_cuda_ftq_supports_op(gate_mm) || !ggml_cuda_ftq_allow_fp16(gate_mm) ||
         !ggml_cuda_ftq_cacheable(gate_mm->src[0])) {
         return false;
     }
@@ -1191,6 +1307,143 @@ bool ggml_cuda_ftq_ext_up_glu(
     return true;
 }
 
+static bool ggml_cuda_ftq_resolve_situ(
+        const ggml_tensor * mm, const ggml_tensor * dst,
+        float beta, float lb, bool packed_swapped,
+        ftq_epilogue & ep, bool & allow_w8a8) {
+    allow_w8a8 = false;
+    if (!mm || !dst || dst->op != GGML_OP_MUL) {
+        return false;
+    }
+    if (!(std::isfinite(beta) && beta > 0.0f && std::isfinite(lb) && lb >= 0.0f)) {
+        return false;
+    }
+    const int64_t N_packed = mm->src[0] ? mm->src[0]->ne[1] : 0;
+    if (N_packed < 2 || (N_packed % 2) != 0) {
+        return false;
+    }
+    bool mm_ok = false;
+    if (mm->op == GGML_OP_MUL_MAT) {
+        if (ggml_cuda_ftq_dense_gemv_valid(mm)) {
+            mm_ok = true;
+        } else if (ggml_cuda_ftq_supports_op(mm) && ggml_cuda_ftq_allow_fp16(mm) && ggml_cuda_ftq_cacheable(mm->src[0]) &&
+                   mm->data != nullptr && ggml_is_contiguous(mm) && mm->ne[1] > 1 && mm->ne[2] == 1 && mm->ne[3] == 1 &&
+                   mm->src[0]->ne[2] == 1 && mm->src[0]->ne[3] == 1 &&
+                   mm->src[1]->ne[2] == 1 && mm->src[1]->ne[3] == 1 &&
+                   !ggml_cuda_ftq_overlap(mm, mm->src[0]) && !ggml_cuda_ftq_overlap(mm, mm->src[1])) {
+            mm_ok = true;
+        }
+    } else {
+        if (!ggml_cuda_ftq_moe_valid(mm, UINT32_MAX, true)) {
+            return false;
+        }
+        const int64_t K         = mm->src[0] ? mm->src[0]->ne[0] : 0;
+        const int64_t n_tokens  = mm->src[1] ? mm->src[1]->ne[2] : 0;
+        const int64_t n_experts = mm->src[0] ? mm->src[0]->ne[2] : 0;
+        const int64_t top_k     = mm->src[2] ? mm->src[2]->ne[0] : 0;
+        const bool    decode_ok = (n_tokens >= 1 && n_tokens <= FTQ_FUSED_MOE_MAX_TOKENS);
+        const bool    prefill_shape_ok = ggml_cuda_ftq_w8a8_allowed(mm) &&
+                                         K > 0 && K <= 133120 &&
+                                         n_tokens >= 32 && (N_packed % 32) == 0 &&
+                                         n_experts > 0 && n_experts <= INT64_MAX / 4 && top_k > 0 &&
+                                         (n_tokens * top_k) >= 4 * n_experts;
+        allow_w8a8 = prefill_shape_ok;
+        mm_ok = decode_ok || prefill_shape_ok;
+    }
+    if (!mm_ok || !ggml_is_contiguous_1(mm) || !ggml_cuda_ftq_dst_valid(mm, dst, N_packed / 2)) {
+        return false;
+    }
+
+    ftq_epilogue_init(&ep);
+    ep.glu_op    = FTQ_GLU_SITU;
+    ep.flags     = FTQ_EPI_PACKED_GATE_UP |
+                   (packed_swapped ? FTQ_EPI_PACKED_SWAPPED : 0u) |
+                   FTQ_EPI_CUSTOM_ALPHA | FTQ_EPI_CUSTOM_LIMIT;
+    ep.glu_alpha = beta;
+    ep.glu_limit = lb;
+    return true;
+}
+
+bool ggml_cuda_ftq_can_fuse_situ(
+        const ggml_tensor * mm, const ggml_tensor * dst, float beta, float lb, bool packed_swapped) {
+    ftq_epilogue ep{};
+    bool allow_w8a8 = false;
+    return ggml_cuda_ftq_resolve_situ(mm, dst, beta, lb, packed_swapped, ep, allow_w8a8);
+}
+
+bool ggml_cuda_ftq_situ(
+        ggml_backend_cuda_context & ctx, ggml_tensor * mm, ggml_tensor * dst,
+        float beta, float lb, bool packed_swapped) {
+    ftq_epilogue ep{};
+    bool allow_w8a8 = false;
+    if (!ggml_cuda_ftq_resolve_situ(mm, dst, beta, lb, packed_swapped, ep, allow_w8a8)) {
+        return false;
+    }
+
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const int64_t K        = src0->ne[0];
+    const int64_t N_packed = src0->ne[1];
+
+    if (mm->op == GGML_OP_MUL_MAT && mm->ne[1] > 1) {
+        const uint32_t M        = (uint32_t) mm->ne[1];
+        const uint32_t out_rows = (uint32_t) (N_packed / 2);
+        ggml_cuda_pool_alloc<float> scratch_mm(ctx.pool());
+        ggml_tensor   tmp_mm = *mm;
+        ggml_tensor * run_mm = mm;
+        if (ggml_cuda_ftq_overlap(mm, dst)) {
+            scratch_mm.alloc((size_t) N_packed * (size_t) M);
+            tmp_mm.data = scratch_mm.get();
+            run_mm      = &tmp_mm;
+        }
+        ggml_cuda_ftq_run_mul_mat(ctx, run_mm);
+        const float * base  = (const float *) run_mm->data;
+        const float * src_g = base + (packed_swapped ? out_rows : 0u);
+        const float * src_u = base + (packed_swapped ? 0u : out_rows);
+        const ptrdiff_t ld_mm = ptrdiff_t(run_mm->nb[1] / sizeof(float));
+        const ptrdiff_t ld_y  = ptrdiff_t(dst->nb[1] / sizeof(float));
+        ggml_cuda_ftq_launch_strided_glu(
+            M, out_rows, ep.glu_op, ep.glu_alpha, ep.glu_limit,
+            src_g, ld_mm, src_u, ld_mm, (float *) dst->data, ld_y, ctx.stream());
+        return true;
+    }
+
+    ftq_ctx * fctx = nullptr;
+    const uint32_t prec_flags = ggml_cuda_ftq_prec_flags(mm, allow_w8a8);
+    const ftq_cmd cmd = ftq_cmd_cuda(ctx.stream(), ftq_buf_null(), FTQ_CMD_DEFAULT);
+
+    if (mm->op == GGML_OP_MUL_MAT) {
+        const auto w = ggml_cuda_ftq_get_tensor(ctx, src0->data, src0->nb[2], K, N_packed, true, &fctx);
+        if ((w.caps & FTQ_WEIGHT_CAP_ROW_TILE) != 0u) {
+            return false;
+        }
+        ftq_linear_op lop;
+        ftq_linear_op_init(&lop);
+        lop.batch      = 1u;
+        lop.x_dtype    = FTQ_DTYPE_F32;
+        lop.y_dtype    = FTQ_DTYPE_F32;
+        lop.prec_flags = prec_flags;
+        lop.x          = ftq_buf_ptr(src1->data, FTQ_BUF_UNSIZED);
+        lop.y          = ftq_buf_ptr(dst->data, FTQ_BUF_UNSIZED);
+        lop.epilogue   = &ep;
+        ggml_cuda_ftq_check(ftq_linear(fctx, &cmd, w.weight.get(), &lop), "ftq_linear(situ)");
+    } else {
+        const auto tbl = ggml_cuda_ftq_get_moe_table(
+            ctx, src0->data, src0->nb[2], (uint32_t) src0->ne[2], K, N_packed, true, &fctx);
+        if (tbl.is_row_tile || !tbl.table) {
+            return false;
+        }
+        if (src1->ne[2] > FTQ_FUSED_MOE_MAX_TOKENS &&
+            (tbl.caps & FTQ_MOE_CAP_PACKED_GLU_PREFILL) == 0u) {
+            return false;
+        }
+        ftq_moe_routed_op mop = ggml_cuda_ftq_make_moe_op(mm, dst, prec_flags);
+        mop.epilogue = &ep;
+        ggml_cuda_ftq_check(ftq_moe_routed(fctx, &cmd, ftq_proj(tbl.table.get(), 0u), &mop), "ftq_moe_routed(situ)");
+    }
+    return true;
+}
+
 bool ggml_cuda_ftq_can_fuse_moe_weighted_reduce(
         const ggml_tensor * mm, const ggml_tensor * probs, const ggml_tensor * res, const ggml_tensor * dst) {
     if (!mm || mm->op != GGML_OP_MUL_MAT_ID || !probs || !dst) {
@@ -1309,6 +1562,40 @@ void ggml_cuda_ftq_dequant_f16(ggml_backend_cuda_context & ctx, const ggml_tenso
     }
 }
 
+void ggml_cuda_ftq_dequant_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, float * dst) {
+    GGML_ASSERT(src0->type == GGML_TYPE_FTQ);
+
+    const int64_t K      = src0->ne[0];
+    const int64_t N      = src0->ne[1];
+    const int64_t n_mats = src0->ne[2]*src0->ne[3];
+    const size_t  blob   = src0->nb[2];
+
+    const bool cache = ggml_cuda_ftq_cacheable(src0);
+    const ftq_cmd cmd = ftq_cmd_cuda(ctx.stream(), ftq_buf_null(), FTQ_CMD_DEFAULT);
+
+    std::vector<ftq_weight_ptr> tmp;
+    if (!cache) {
+        tmp.reserve((size_t) n_mats);
+    }
+    for (int64_t im = 0; im < n_mats; ++im) {
+        ftq_ctx * fctx = nullptr;
+        auto w = ggml_cuda_ftq_get_tensor(
+            ctx, (const char *) src0->data + im*blob, blob, K, N, cache, &fctx);
+
+        ftq_decode_op dop;
+        ftq_decode_op_init(&dop);
+        dop.dst_dtype            = FTQ_DTYPE_F32;
+        dop.domain               = FTQ_DOMAIN_LOGICAL;
+        dop.flags                = FTQ_DECODE_DEFAULT;
+        dop.dst                  = ftq_buf_ptr(dst + im*N*K, (uint64_t) N * (uint64_t) K * sizeof(float));
+        dop.dst_row_stride_bytes = (uint64_t) K * sizeof(float);
+        ggml_cuda_ftq_check(ftq_decode(fctx, &cmd, w.weight.get(), &dop), "ftq_decode(f32)");
+        if (!cache) {
+            tmp.push_back(std::move(w.weight));
+        }
+    }
+}
+
 void ggml_cuda_ftq_evict(int device, const void * ptr, size_t size) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || size == 0) {
         return;
@@ -1375,11 +1662,11 @@ bool ggml_cuda_ftq_node_graph_safe(const ggml_tensor * node) {
     if (!ggml_cuda_ftq_cacheable(src0)) {
         return false;
     }
-    if (node->op == GGML_OP_MUL_MAT) {
+    if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_GET_ROWS) {
         return src0->nb[1] == 0 && src0->nb[2] >= 64 &&
                (src0->ne[3] == 1 || src0->nb[3] == (size_t) src0->ne[2] * src0->nb[2]);
     }
-    return ggml_cuda_ftq_moe_valid(node, UINT32_MAX, true);
+    return ggml_cuda_ftq_moe_valid(node, UINT32_MAX, true, false);
 }
 
 ggml_cuda_ftq_capture_pin::ggml_cuda_ftq_capture_pin(const std::vector<std::shared_ptr<void>> * handles) {
@@ -1410,7 +1697,7 @@ bool ggml_cuda_ftq_prepare_graph(
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
-        if ((node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) ||
+        if ((node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID && node->op != GGML_OP_GET_ROWS) ||
             !node->src[0] || node->src[0]->type != GGML_TYPE_FTQ) {
             continue;
         }
@@ -1419,7 +1706,7 @@ bool ggml_cuda_ftq_prepare_graph(
         }
         const ggml_tensor * src0 = node->src[0];
         ftq_ctx * fctx = nullptr;
-        if (node->op == GGML_OP_MUL_MAT) {
+        if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_GET_ROWS) {
             const int64_t K      = src0->ne[0];
             const int64_t N      = src0->ne[1];
             const int64_t n_mats = src0->ne[2] * src0->ne[3];
@@ -1427,6 +1714,11 @@ bool ggml_cuda_ftq_prepare_graph(
             for (int64_t im = 0; im < n_mats; ++im) {
                 const void * d_blob = (const char *) src0->data + im * blob;
                 auto t = ggml_cuda_ftq_get_tensor(ctx, d_blob, blob, K, N, true, &fctx);
+                if (node->op == GGML_OP_GET_ROWS &&
+                    (t.flags & FTQ_FLAG_ROW_TILE) == 0u && (t.flags & FTQ_FLAG_ROT_OUT_128) != 0u) {
+                    // ROT_OUT_128 GET_ROWS uses pool decode fallback; keep out of graph capture.
+                    return false;
+                }
                 if (pinned) {
                     pinned->tensors[std::make_pair(d_blob, blob)] = std::move(t);
                 }

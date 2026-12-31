@@ -5,8 +5,14 @@
 #include <memory>
 #include <vector>
 
-// FTQ weights (src0) for MUL_MAT and MUL_MAT_ID
+// FTQ weights (src0) for MUL_MAT, MUL_MAT_ID and GET_ROWS
 bool ggml_cuda_ftq_supports_op(const ggml_tensor * op);
+
+// returns true if op allows FP16/W8A8 execution (false when F32 precision is requested)
+bool ggml_cuda_ftq_allow_fp16(const ggml_tensor * mm);
+
+// gathers rows from FTQ src0 into F32 dst (native ftq_get_rows or F32 decode fallback for ROT_OUT_128)
+void ggml_cuda_ftq_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 // a single src1 row or batched GEMM through fused FTQ kernels, returns false if the op has to use the F16 path
 bool ggml_cuda_ftq_mul_mat_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
@@ -56,6 +62,20 @@ bool ggml_cuda_ftq_ext_up_glu(
         const ggml_tensor *         ext_up,
         ggml_tensor *               glu);
 
+bool ggml_cuda_ftq_can_fuse_situ(
+        const ggml_tensor * mm,
+        const ggml_tensor * dst,
+        float               beta,
+        float               lb,
+        bool                packed_swapped);
+bool ggml_cuda_ftq_situ(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor *               mm,
+        ggml_tensor *               dst,
+        float                       beta,
+        float                       lb,
+        bool                        packed_swapped);
+
 bool ggml_cuda_ftq_can_fuse_moe_weighted_reduce(
         const ggml_tensor * mm,
         const ggml_tensor * probs,
@@ -70,6 +90,9 @@ bool ggml_cuda_ftq_moe_weighted_reduce(
 
 // dequantizes all matrices of src0 into a contiguous F16 [K, N, ne02, ne03] tensor
 void ggml_cuda_ftq_dequant_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, half * dst);
+
+// dequantizes all matrices of src0 into a contiguous F32 [K, N, ne02, ne03] tensor
+void ggml_cuda_ftq_dequant_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, float * dst);
 
 // drops the cached FTQ views of the device memory [ptr, ptr + size)
 void ggml_cuda_ftq_evict(int device, const void * ptr, size_t size);

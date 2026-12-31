@@ -2365,6 +2365,7 @@ struct ggml_cuda_ftq_match {
         DUAL_GLU,            // Pattern 1: { op, bias_op, op, bias_op, GLU } or Pattern 2: { op, op, GLU }
         PACKED_GLU,          // Pattern 3/3b/3c: { op, [VIEW, [CONT], VIEW, [CONT]], GLU }
         EXT_UP_GLU,          // Pattern 3d/3e/3f: { MUL_MAT, [MUL_MAT], [VIEW, CONT], GLU }
+        SITU,                // Pattern 6: packed SITU activation on two half-row VIEWs of gate_up
         MOE_WEIGHTED_REDUCE, // Pattern 5: { MUL_MAT_ID, MUL, k*VIEW, (k-1)*ADD, [ADD(res)] }
         ADD,                 // Pattern 4: { op, bias_op }
     };
@@ -2382,7 +2383,129 @@ struct ggml_cuda_ftq_match {
     ggml_tensor *       dst            = nullptr;
     bool                packed_swapped = false;
     bool                from_views     = false;
+    float               situ_beta      = 0.0f;
+    float               situ_lb        = 0.0f;
 };
+
+static bool ggml_cuda_ftq_match_situ(const ggml_cgraph * cgraph, int i, ggml_cuda_ftq_match & out) {
+    ggml_tensor * first = cgraph->nodes[i];
+    if ((first->op != GGML_OP_MUL_MAT && first->op != GGML_OP_MUL_MAT_ID) || (first->src[0]->ne[1] % 2) != 0) {
+        return false;
+    }
+    const auto inv_scale_ok = [](float s_inv, float s) {
+        if (!std::isfinite(s) || s <= 0.0f || !std::isfinite(s_inv) || s_inv <= 0.0f) {
+            return false;
+        }
+        const float inv = 1.0f / s;
+        return std::isfinite(inv) && std::fabs(s_inv - inv) <= 1e-5f * inv;
+    };
+    const auto is_mul_of = [](const ggml_tensor * mul, const ggml_tensor * a, const ggml_tensor * b) {
+        return mul->op == GGML_OP_MUL &&
+               ((mul->src[0] == a && mul->src[1] == b) || (mul->src[0] == b && mul->src[1] == a));
+    };
+
+    // Collect 6 (lb == 0) or 9 (lb > 0) non-VIEW compute nodes after first, allowing up to 2 interior VIEWs of first.
+    const int max_raw = 13;
+    ggml_tensor * logical[10];
+    int n_logical = 0;
+    int raw_count = 1;
+    int n_views   = 0;
+    while (i + raw_count < cgraph->n_nodes && raw_count < max_raw && n_logical < 10) {
+        ggml_tensor * n = cgraph->nodes[i + raw_count];
+        if (n->op == GGML_OP_VIEW && n->view_src == first && n_views < 2) {
+            ++n_views;
+            ++raw_count;
+            continue;
+        }
+        logical[n_logical++] = n;
+        ++raw_count;
+        if ((n_logical == 6 || n_logical == 9) && n->op == GGML_OP_MUL) {
+            break;
+        }
+    }
+    if (n_logical != 6 && n_logical != 9) {
+        return false;
+    }
+
+    // logical[0..4]: SCALE(gate_v, 1/beta) -> TANH -> SCALE(beta) -> SIGMOID(gate_v) -> MUL
+    if (logical[0]->op != GGML_OP_SCALE ||
+        logical[1]->op != GGML_OP_UNARY || ggml_get_unary_op(logical[1]) != GGML_UNARY_OP_TANH ||
+        logical[2]->op != GGML_OP_SCALE ||
+        logical[3]->op != GGML_OP_UNARY || ggml_get_unary_op(logical[3]) != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+    ggml_tensor * gate_v = logical[0]->src[0];
+    if (logical[1]->src[0] != logical[0] || logical[2]->src[0] != logical[1] ||
+        logical[3]->src[0] != gate_v     || !is_mul_of(logical[4], logical[2], logical[3])) {
+        return false;
+    }
+    const float s0 = ggml_get_op_params_f32(logical[0], 0);
+    const float b0 = ggml_get_op_params_f32(logical[0], 1);
+    const float s1 = ggml_get_op_params_f32(logical[2], 0);
+    const float b1 = ggml_get_op_params_f32(logical[2], 1);
+    if (b0 != 0.0f || b1 != 0.0f || !inv_scale_ok(s0, s1)) {
+        return false;
+    }
+
+    ggml_tensor * up_v = nullptr;
+    float lb = 0.0f;
+    ggml_tensor * dst = logical[n_logical - 1];
+    if (n_logical == 9) {
+        if (logical[5]->op != GGML_OP_SCALE ||
+            logical[6]->op != GGML_OP_UNARY || ggml_get_unary_op(logical[6]) != GGML_UNARY_OP_TANH ||
+            logical[7]->op != GGML_OP_SCALE) {
+            return false;
+        }
+        up_v = logical[5]->src[0];
+        if (logical[6]->src[0] != logical[5] || logical[7]->src[0] != logical[6] ||
+            !is_mul_of(logical[8], logical[4], logical[7])) {
+            return false;
+        }
+        const float s2 = ggml_get_op_params_f32(logical[5], 0);
+        const float b2 = ggml_get_op_params_f32(logical[5], 1);
+        const float s3 = ggml_get_op_params_f32(logical[7], 0);
+        const float b3 = ggml_get_op_params_f32(logical[7], 1);
+        if (b2 != 0.0f || b3 != 0.0f || !inv_scale_ok(s2, s3)) {
+            return false;
+        }
+        lb = s3;
+    } else {
+        if (logical[5]->op != GGML_OP_MUL) {
+            return false;
+        }
+        up_v = (logical[5]->src[0] == logical[4]) ? logical[5]->src[1]
+             : (logical[5]->src[1] == logical[4]) ? logical[5]->src[0]
+             : nullptr;
+    }
+
+    bool swapped = false;
+    if (!ggml_cuda_ftq_packed_views(first, gate_v, up_v, &swapped)) {
+        return false;
+    }
+    for (int k = 0; k < n_logical; ++k) {
+        if (logical[k]->type != GGML_TYPE_F32 || !ggml_are_same_shape(gate_v, logical[k])) {
+            return false;
+        }
+    }
+
+    ggml_op raw_ops[13];
+    for (int k = 0; k < raw_count; ++k) {
+        raw_ops[k] = cgraph->nodes[i + k]->op;
+    }
+    const int out_idx = i + raw_count - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, raw_count, raw_ops, &out_idx, 1)) {
+        return false;
+    }
+
+    out.kind           = ggml_cuda_ftq_match::SITU;
+    out.skip           = raw_count - 1;
+    out.up             = first;
+    out.dst            = dst;
+    out.packed_swapped = swapped;
+    out.situ_beta      = s1;
+    out.situ_lb        = lb;
+    return true;
+}
 
 static bool ggml_cuda_ftq_match_fusion(const ggml_cgraph * cgraph, int i, ggml_cuda_ftq_match & out) {
     out = {};
@@ -2455,6 +2578,11 @@ static bool ggml_cuda_ftq_match_fusion(const ggml_cgraph * cgraph, int i, ggml_c
         }
         return false;
     };
+
+    // Pattern 6: packed SITU activation on two half-row VIEWs of gate_up
+    if (ggml_cuda_ftq_match_situ(cgraph, i, out)) {
+        return true;
+    }
 
     // Pattern 3b: { op, VIEW, CONT, VIEW, CONT, GLU } (skip = 5, Qwen4 Attn packed)
     if (ggml_can_fuse_subgraph(cgraph, i, { op, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_GLU }, { i + 5 })) {
@@ -2761,6 +2889,15 @@ static int ggml_cuda_try_fuse_ftq(ggml_backend_cuda_context * cuda_ctx, ggml_cgr
                 }
             }
             return ggml_cuda_ftq_ext_up_glu(*cuda_ctx, match.up, match.pre_mm, match.up_bias, match.dst) ? match.skip : 0;
+        }
+        case ggml_cuda_ftq_match::SITU: {
+            const int out_idx = i + match.skip;
+            if (ggml_cuda_ftq_can_fuse_situ(match.up, match.dst, match.situ_beta, match.situ_lb, match.packed_swapped) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.skip + 1, &out_idx, 1) &&
+                ggml_cuda_ftq_situ(*cuda_ctx, match.up, match.dst, match.situ_beta, match.situ_lb, match.packed_swapped)) {
+                return match.skip;
+            }
+            return 0;
         }
         case ggml_cuda_ftq_match::ADD:
             return ggml_cuda_ftq_try_fuse_add(cuda_ctx, cgraph, i, match.up, match.bias_op, match.dst, match.up_bias);
