@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  FTQ_REV: bcd9a13af1bf3051d996410c3f085e5b77ecb88a
+  FTQ_REV: ef25823ce63cfd32c88d7117b5dd8705ce4c7430
 
 jobs:
   integration:
@@ -43,9 +43,8 @@ jobs:
       - run: python3 FTQ/tests/check_hot_paths.py llama.cpp
       - name: Check FTQ API parity across llama.cpp backends
         run: |
-          if [ -f FTQ/tests/check_llama_parity.py ]; then
-            python3 FTQ/tests/check_llama_parity.py llama.cpp
-          fi
+          python3 FTQ/tests/check_llama_parity.py --self-test
+          python3 FTQ/tests/check_llama_parity.py llama.cpp
       - if: matrix.backend == 'vulkan'
         run: |
           sudo apt-get update
