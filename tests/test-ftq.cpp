@@ -1640,13 +1640,17 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
         printf("  [PASS] %s rel_err=%.3e\n", label, err);
     }
 
-    // H9 regression: ROW_TILE Dense B=2 with 4-byte-aligned (non-float2-aligned) stride or offset.
-    for (int mode = 0; mode < 2; ++mode) {
-        const int64_t B = 2;
+    // H9/H10/H11 regression: ROW_TILE Dense with 4-byte-aligned (non-float2-aligned) stride or offset.
+    for (int mode = 0; mode < 5; ++mode) {
+        const bool strict_f32 = (mode < 3);
+        const int64_t B = (mode == 2) ? 1 : 2;
         const size_t row_bytes = (size_t) K * sizeof(float);
-        const size_t nb1 = (mode == 0) ? (row_bytes + 4u) : row_bytes;
-        const size_t off = (mode == 0) ? 0u : 4u;
-        const char * tag = (mode == 0) ? "rowtile_dense_nb1_1028" : "rowtile_dense_off4";
+        const size_t nb1 = (mode == 0 || mode == 2 || mode == 3) ? (row_bytes + 4u) : row_bytes;
+        const size_t off = (mode == 1 || mode == 4) ? 4u : 0u;
+        const char * tag = (mode == 0) ? "rowtile_dense_nb1_1028" :
+                           (mode == 1) ? "rowtile_dense_off4" :
+                           (mode == 2) ? "rowtile_dense_b1_nb1_1028" :
+                           (mode == 3) ? "rowtile_dense_def_nb1_1028" : "rowtile_dense_def_off4";
         ftq_case rc;
         rc.name    = tag;
         rc.K       = K;
@@ -1674,7 +1678,7 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
                         "%s ref", tag);
         }
         char label[256];
-        snprintf(label, sizeof(label), "%-8s PREC_F32(%s)", br.name, tag);
+        snprintf(label, sizeof(label), "%-8s %s(%s)", br.name, strict_f32 ? "PREC_F32" : "DEFAULT", tag);
         ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
         ggml_context * ctx_w = ggml_init(ip);
         ggml_context * ctx   = ggml_init(ip);
@@ -1685,7 +1689,9 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
         ggml_tensor * tx_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) x_raw.size());
         ggml_tensor * tx      = ggml_view_2d(ctx, tx_base, K, B, nb1, off);
         ggml_tensor * mm      = ggml_mul_mat(ctx, tw, tx);
-        TEST_ASSERT(ggml_prec_set_src(mm, GGML_PREC_F32, 1), "%s prec_set_src", label);
+        if (strict_f32) {
+            TEST_ASSERT(ggml_prec_set_src(mm, GGML_PREC_F32, 1), "%s prec_set_src", label);
+        }
         TEST_ASSERT(ggml_backend_supports_op(br.backend, mm), "%s unsupported", label);
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
         ggml_backend_tensor_set(tx_base, x_raw.data(), 0, x_raw.size() * sizeof(float));
@@ -1699,8 +1705,94 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
         ggml_free(ctx);
         ggml_free(ctx_w);
         double err = rel_err(out.data(), ref.data(), ref.size());
-        TEST_ASSERT(std::isfinite(err) && err < 1e-4, "%s rel_err=%.3e", label, err);
+        const double tol = strict_f32 ? 1e-4 : 5e-3;
+        TEST_ASSERT(std::isfinite(err) && err < tol, "%s rel_err=%.3e", label, err);
         printf("  [PASS] %s rel_err=%.3e\n", label, err);
+    }
+
+    // H12 regression: default-precision ROW_TILE MMID with nb11=0 or transposed IDs on CUDA.
+    if (is_cuda) {
+        for (int h12_mode = 0; h12_mode < 2; ++h12_mode) {
+            const int64_t n_exp = 4, top_k = 2, n_tokens = 16;
+            const size_t row_bytes = (size_t) K * sizeof(float);
+            const size_t nb11 = (h12_mode == 0) ? 0u : row_bytes;
+            const size_t nb12 = (h12_mode == 0) ? (row_bytes + 16u) : row_bytes;
+            const char * tag  = (h12_mode == 0) ? "rowtile_mmid_def_nb11_0" : "rowtile_mmid_def_tids";
+            ftq_case rc;
+            rc.name    = tag;
+            rc.K       = K;
+            rc.N       = N;
+            rc.n_exp   = n_exp;
+            rc.rate_q3 = FTQ_BPW_8_000;
+            rc.flags   = FTQ_FLAG_ROW_TILE;
+            TEST_ASSERT(ftq_case_fill_synthetic(rc, 9570u + (uint32_t) h12_mode), "%s fixture", tag);
+
+            std::mt19937 rng(9572u + (uint32_t) h12_mode);
+            const size_t x_stride_f = nb12 / sizeof(float);
+            std::vector<float> x_raw((size_t) n_tokens * x_stride_f, -77.0f);
+            std::vector<float> x_tok((size_t) K);
+            for (int64_t tok = 0; tok < n_tokens; ++tok) {
+                fill_rand(x_tok, rng);
+                std::memcpy(x_raw.data() + (size_t) tok * x_stride_f, x_tok.data(), row_bytes);
+            }
+            std::vector<int32_t> ids((size_t) top_k * n_tokens);
+            std::vector<int32_t> ids_store((size_t) top_k * n_tokens);
+            for (int64_t tok = 0; tok < n_tokens; ++tok) {
+                for (int64_t k = 0; k < top_k; ++k) {
+                    const int32_t e = (int32_t) ((tok + k) % n_exp);
+                    ids[(size_t) tok * top_k + k] = e;
+                    if (h12_mode == 1) {
+                        ids_store[(size_t) k * n_tokens + tok] = e;
+                    } else {
+                        ids_store[(size_t) tok * top_k + k] = e;
+                    }
+                }
+            }
+            std::vector<float> ref((size_t) N * top_k * n_tokens);
+            std::vector<std::vector<float>> w_cache((size_t) n_exp);
+            for (int64_t tok = 0; tok < n_tokens; ++tok) {
+                for (int64_t k = 0; k < top_k; ++k) {
+                    const int32_t e = ids[(size_t) tok * top_k + k];
+                    ftq_tensor t{};
+                    TEST_ASSERT(ftq_case_view(rc, e, t), "%s view", tag);
+                    TEST_ASSERT(ftq_ref_gemv_mat(t, x_raw.data() + (size_t) tok * x_stride_f,
+                                                 ref.data() + ((size_t) tok * top_k + k) * N, w_cache[(size_t) e]),
+                                "%s ref", tag);
+                }
+            }
+            char label[256];
+            snprintf(label, sizeof(label), "%-8s DEFAULT(%s)", br.name, tag);
+            ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+            ggml_context * ctx_w = ggml_init(ip);
+            ggml_context * ctx   = ggml_init(ip);
+            ggml_tensor * tw      = ftq_new_tensor(ctx_w, rc);
+            ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
+            ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_tensor_set(tw, rc.data.data(), 0, rc.data.size());
+            ggml_tensor * tx_base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) x_raw.size());
+            ggml_tensor * tx      = ggml_view_3d(ctx, tx_base, K, 1, n_tokens, nb11, nb12, 0);
+            ggml_tensor * tids_b  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) ids_store.size());
+            ggml_tensor * tids    = (h12_mode == 1)
+                ? ggml_transpose(ctx, ggml_view_2d(ctx, tids_b, n_tokens, top_k, (size_t) n_tokens * sizeof(int32_t), 0))
+                : ggml_view_2d(ctx, tids_b, top_k, n_tokens, (size_t) top_k * sizeof(int32_t), 0);
+            ggml_tensor * mm      = ggml_mul_mat_id(ctx, tw, tx, tids);
+            TEST_ASSERT(ggml_backend_supports_op(br.backend, mm), "%s unsupported", label);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+            ggml_backend_tensor_set(tx_base, x_raw.data(), 0, x_raw.size() * sizeof(float));
+            ggml_backend_tensor_set(tids_b, ids_store.data(), 0, ids_store.size() * sizeof(int32_t));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, mm);
+            TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s compute", label);
+            std::vector<float> out(ref.size());
+            ggml_backend_tensor_get(mm, out.data(), 0, out.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+            ggml_backend_buffer_free(buf_w);
+            ggml_free(ctx);
+            ggml_free(ctx_w);
+            double err = rel_err(out.data(), ref.data(), ref.size());
+            TEST_ASSERT(std::isfinite(err) && err < 5e-3, "%s rel_err=%.3e", label, err);
+            printf("  [PASS] %s rel_err=%.3e\n", label, err);
+        }
     }
     return true;
 }
