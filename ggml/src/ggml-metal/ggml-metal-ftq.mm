@@ -79,6 +79,61 @@ kernel void ftq_moe_reduce_add(
     }
     dst[ulong(t)*a.y_row_s + r] = sum;
 }
+
+struct ftq_get_rows_checked_args {
+    ulong K;
+    ulong N;
+    ulong ne02;
+    ulong ne10;
+    ulong ne11;
+    ulong ne12;
+    ulong r2;
+    ulong r3;
+    ulong nb10;
+    ulong nb11;
+    ulong nb12;
+    ulong nb1;
+    ulong nb2;
+    ulong nb3;
+};
+
+static inline int ftq_load_i32_unaligned(device const uchar * p) {
+    uint v = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24);
+    return as_type<int>(v);
+}
+
+static inline void ftq_store_f32_unaligned(device uchar * p, float x) {
+    uint v = as_type<uint>(x);
+    p[0] = uchar(v & 0xffu);
+    p[1] = uchar((v >> 8) & 0xffu);
+    p[2] = uchar((v >> 16) & 0xffu);
+    p[3] = uchar((v >> 24) & 0xffu);
+}
+
+kernel void ftq_get_rows_f32_checked(
+        device const float * w32 [[buffer(0)]],
+        device const uchar * ids [[buffer(1)]],
+        device       uchar * dst [[buffer(2)]],
+        constant ftq_get_rows_checked_args & a [[buffer(3)]],
+        uint3 tid [[thread_position_in_grid]]) {
+    ulong col = tid.x;
+    ulong row = tid.y;
+    ulong sl  = tid.z;
+    if (col >= a.K || row >= a.ne10 || sl >= a.ne11 * a.ne12) {
+        return;
+    }
+    ulong i11 = sl % a.ne11;
+    ulong i12 = sl / a.ne11;
+    ulong i02 = i11 / a.r2;
+    ulong i03 = i12 / a.r3;
+    int row_id = ftq_load_i32_unaligned(ids + row * a.nb10 + i11 * a.nb11 + i12 * a.nb12);
+    float val = 0.0f;
+    if (row_id >= 0 && ulong(row_id) < a.N) {
+        ulong mat_idx = i03 * a.ne02 + i02;
+        val = w32[(mat_idx * a.N + ulong(row_id)) * a.K + col];
+    }
+    ftq_store_f32_unaligned(dst + row * a.nb1 + i11 * a.nb2 + i12 * a.nb3 + col * 4ul, val);
+}
 )";
 
 static size_t ggml_metal_ftq_hash_combine(size_t h, size_t v) {
@@ -168,6 +223,7 @@ struct ggml_metal_ftq_state {
 
     id<MTLComputePipelineState> pipeline_f32_gather = nil;
     id<MTLComputePipelineState> pipeline_moe_reduce_add = nil;
+    id<MTLComputePipelineState> pipeline_get_rows_f32_checked = nil;
 
     // per-command-buffer reusable scratch pool (recycled via MTLCommandBuffer completion handler)
     std::shared_ptr<ggml_metal_ftq_scratch_pool> scratch_pool;
@@ -264,6 +320,7 @@ static void ggml_metal_ftq_ensure_init(ggml_metal_ftq_state * st) {
         }
         st->pipeline_f32_gather = ggml_metal_ftq_pipeline(st->device, lib, "ftq_f32_gather");
         st->pipeline_moe_reduce_add = ggml_metal_ftq_pipeline(st->device, lib, "ftq_moe_reduce_add");
+        st->pipeline_get_rows_f32_checked = ggml_metal_ftq_pipeline(st->device, lib, "ftq_get_rows_f32_checked");
     }
 }
 
@@ -878,16 +935,15 @@ bool ggml_metal_ftq_supports_op(const struct ggml_tensor * op) {
     return true;
 }
 
-bool ggml_metal_ftq_encode_get_rows(
-        ggml_metal_device_t          dev,
-        ggml_metal_cmd_buf_t         cmd_buf,
-        ggml_metal_encoder_t         enc,
-        bool                         is_concurrent,
-        const struct ggml_tensor   * op,
-        struct ggml_metal_buffer_id  bid_src0,
-        struct ggml_metal_buffer_id  bid_src1,
-        struct ggml_metal_buffer_id  bid_dst,
-        struct ggml_metal_buffer_id * bid_w32) {
+void ggml_metal_ftq_encode_get_rows(
+        ggml_metal_device_t         dev,
+        ggml_metal_cmd_buf_t        cmd_buf,
+        ggml_metal_encoder_t        enc,
+        bool                        is_concurrent,
+        const struct ggml_tensor  * op,
+        struct ggml_metal_buffer_id bid_src0,
+        struct ggml_metal_buffer_id bid_src1,
+        struct ggml_metal_buffer_id bid_dst) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
 
@@ -904,7 +960,7 @@ bool ggml_metal_ftq_encode_get_rows(
     const int64_t ne11 = src1->ne[1];
     const int64_t ne12 = src1->ne[2];
     if (ne10 == 0 || ne11 == 0 || ne12 == 0) {
-        return true;
+        return;
     }
     const int64_t r2 = std::max<int64_t>(ne11 / ne02, 1);
     const int64_t r3 = std::max<int64_t>(ne12 / ne03, 1);
@@ -943,14 +999,15 @@ bool ggml_metal_ftq_encode_get_rows(
             }
         }
 
+        id<MTLBuffer> buf1 = (__bridge id<MTLBuffer>) bid_src1.metal;
+        id<MTLBuffer> bufd = (__bridge id<MTLBuffer>) bid_dst.metal;
+
         const bool aligned_ok = ((bid_src1.offs & 3u) == 0u) && ((bid_dst.offs & 3u) == 0u);
         if (!any_rot_out_non_tile && aligned_ok && ne10 <= UINT32_MAX) {
             lock.unlock();
 
             const uint64_t ids_span = (uint64_t) ne10 * sizeof(int32_t);
             const uint64_t dst_span = (uint64_t) (ne10 - 1) * op->nb[1] + (uint64_t) K * sizeof(float);
-            id<MTLBuffer> buf1 = (__bridge id<MTLBuffer>) bid_src1.metal;
-            id<MTLBuffer> bufd = (__bridge id<MTLBuffer>) bid_dst.metal;
 
             for (int64_t i12 = 0; i12 < ne12; ++i12) {
                 const int64_t i03 = i12 / r3;
@@ -973,13 +1030,15 @@ bool ggml_metal_ftq_encode_get_rows(
                         "ftq_get_rows");
                 }
             }
-            return true;
+            return;
         }
 
-        // Fallback: decode to F32 scratch buffer and let ggml Metal gather rows.
+        // Fallback: decode to F32 scratch buffer, then run bounds-checked byte-safe gather kernel.
+        GGML_ASSERT(raw_enc != nullptr);
         const size_t mat_bytes = (size_t) K * (size_t) N * sizeof(float);
         GGML_ASSERT(n_mats > 0 && mat_bytes <= SIZE_MAX / (size_t) n_mats);
         id<MTLBuffer> sw = ggml_metal_ftq_checkout_scratch(st, cmd, mat_bytes * (size_t) n_mats);
+        id<MTLComputePipelineState> pso = st->pipeline_get_rows_f32_checked;
         lock.unlock();
 
         for (int64_t im = 0; im < n_mats; ++im) {
@@ -998,9 +1057,54 @@ bool ggml_metal_ftq_encode_get_rows(
                 "ftq_decode(get_rows_f32)");
         }
 
-        bid_w32->metal = (__bridge void *) sw;
-        bid_w32->offs  = 0;
-        return false;
+        id<MTLComputeCommandEncoder> mtl_enc = (__bridge id<MTLComputeCommandEncoder>) raw_enc;
+        if (is_concurrent) {
+            id<MTLResource> res[1] = { sw };
+            [mtl_enc memoryBarrierWithResources:res count:1];
+        }
+
+        struct ftq_get_rows_checked_args {
+            uint64_t K;
+            uint64_t N;
+            uint64_t ne02;
+            uint64_t ne10;
+            uint64_t ne11;
+            uint64_t ne12;
+            uint64_t r2;
+            uint64_t r3;
+            uint64_t nb10;
+            uint64_t nb11;
+            uint64_t nb12;
+            uint64_t nb1;
+            uint64_t nb2;
+            uint64_t nb3;
+        } args = {
+            (uint64_t) K,
+            (uint64_t) N,
+            (uint64_t) ne02,
+            (uint64_t) ne10,
+            (uint64_t) ne11,
+            (uint64_t) ne12,
+            (uint64_t) r2,
+            (uint64_t) r3,
+            (uint64_t) src1->nb[0],
+            (uint64_t) src1->nb[1],
+            (uint64_t) src1->nb[2],
+            (uint64_t) op->nb[1],
+            (uint64_t) op->nb[2],
+            (uint64_t) op->nb[3],
+        };
+        [mtl_enc setComputePipelineState:pso];
+        [mtl_enc setBuffer:sw   offset:0             atIndex:0];
+        [mtl_enc setBuffer:buf1 offset:bid_src1.offs atIndex:1];
+        [mtl_enc setBuffer:bufd offset:bid_dst.offs  atIndex:2];
+        [mtl_enc setBytes:&args length:sizeof(args)  atIndex:3];
+        const NSUInteger tx = MIN((NSUInteger) 64, MIN((NSUInteger) K, pso.maxTotalThreadsPerThreadgroup));
+        const NSUInteger ty = MIN((NSUInteger) 4,  pso.maxTotalThreadsPerThreadgroup / tx);
+        const NSUInteger gx = ((NSUInteger) K + tx - 1) / tx;
+        const NSUInteger gy = ((NSUInteger) ne10 + ty - 1) / ty;
+        const NSUInteger gz = (NSUInteger) (ne11 * ne12);
+        [mtl_enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(tx, ty, 1)];
     }
 }
 

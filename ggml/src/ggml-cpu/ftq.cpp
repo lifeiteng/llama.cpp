@@ -456,16 +456,10 @@ void ggml_cpu_ftq_get_rows(const struct ggml_compute_params * params, struct ggm
             const int32_t * ids_ptr = nullptr;
             if (nb10 == sizeof(int32_t) && ((uintptr_t) src1_base % alignof(int32_t)) == 0) {
                 ids_ptr = (const int32_t *) src1_base;
-                for (int64_t k = 0; k < n; ++k) {
-                    const int64_t r = ids_ptr[k];
-                    GGML_ASSERT(r >= 0 && r < ne01);
-                }
             } else {
                 row_ids.resize((size_t) n);
                 for (int64_t k = 0; k < n; ++k) {
-                    const int32_t r = read_i32_unaligned(src1_base + (size_t) k*nb10);
-                    GGML_ASSERT(r >= 0 && r < ne01);
-                    row_ids[(size_t) k] = r;
+                    row_ids[(size_t) k] = read_i32_unaligned(src1_base + (size_t) k*nb10);
                 }
                 ids_ptr = row_ids.data();
             }
@@ -477,7 +471,7 @@ void ggml_cpu_ftq_get_rows(const struct ggml_compute_params * params, struct ggm
                 ftq_get_rows_op_init(&op);
                 op.n_rows               = (uint32_t) n;
                 op.dst_dtype            = FTQ_DTYPE_F32;
-                op.flags                = FTQ_GET_ROWS_STRICT_OOB;
+                op.flags                = FTQ_GET_ROWS_DEFAULT;
                 op.row_ids              = ftq_buf_ptr(ids_ptr, (uint64_t) n * sizeof(int32_t));
                 op.dst                  = ftq_buf_ptr(dst_base, (uint64_t)(n - 1) * (uint64_t) nb1 + (uint64_t) ne00 * sizeof(float));
                 op.dst_row_stride_bytes = (uint64_t) nb1;
@@ -488,7 +482,7 @@ void ggml_cpu_ftq_get_rows(const struct ggml_compute_params * params, struct ggm
                     ftq_get_rows_op_init(&op);
                     op.n_rows    = 1u;
                     op.dst_dtype = FTQ_DTYPE_F32;
-                    op.flags     = FTQ_GET_ROWS_STRICT_OOB;
+                    op.flags     = FTQ_GET_ROWS_DEFAULT;
                     op.row_ids   = ftq_buf_ptr(ids_ptr + k, sizeof(int32_t));
                     op.dst       = ftq_buf_ptr(dst_base + (size_t) k*nb1, (uint64_t) ne00 * sizeof(float));
                     ftq_check(ftq_get_rows(cache.ctx, &cmd, w, &op), "ftq_get_rows");
@@ -501,7 +495,11 @@ void ggml_cpu_ftq_get_rows(const struct ggml_compute_params * params, struct ggm
         }
 
         const int64_t r = read_i32_unaligned((const char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
-        GGML_ASSERT(r >= 0 && r < ne01);
+        if (r < 0 || r >= ne01) {
+            memset((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3, 0, (size_t) ne00 * sizeof(float));
+            ++ir;
+            continue;
+        }
 
         if (blob != blob_dec || r < row0 || r >= row0 + n_rows) {
             // the output rotation mixes 128 rows (8 tile rows), so decode the whole group

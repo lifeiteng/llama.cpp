@@ -208,6 +208,35 @@ bool ggml_cuda_ftq_supports_op(const ggml_tensor * op) {
     return true;
 }
 
+static __global__ void ftq_get_rows_f32_checked_kernel(
+        const float * __restrict__ w32,
+        const char  * __restrict__ ids_bytes,
+        char        * __restrict__ dst_bytes,
+        int64_t K, int64_t N, int64_t ne02,
+        int64_t ne10, int64_t ne11, int64_t ne12,
+        int64_t r2, int64_t r3,
+        size_t nb10, size_t nb11, size_t nb12,
+        size_t nb1, size_t nb2, size_t nb3) {
+    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t row = (int64_t) blockIdx.y * blockDim.y + threadIdx.y;
+    const int64_t sl  = (int64_t) blockIdx.z;
+    if (col >= K || row >= ne10 || sl >= ne11 * ne12) {
+        return;
+    }
+    const int64_t i11 = sl % ne11;
+    const int64_t i12 = sl / ne11;
+    const int64_t i02 = i11 / r2;
+    const int64_t i03 = i12 / r3;
+    int32_t row_id = 0;
+    memcpy(&row_id, ids_bytes + (size_t) row * nb10 + (size_t) i11 * nb11 + (size_t) i12 * nb12, sizeof(int32_t));
+    float val = 0.0f;
+    if (row_id >= 0 && (int64_t) row_id < N) {
+        const int64_t mat_idx = i03 * ne02 + i02;
+        val = w32[(mat_idx * N + (int64_t) row_id) * K + col];
+    }
+    memcpy(dst_bytes + (size_t) row * nb1 + (size_t) i11 * nb2 + (size_t) i12 * nb3 + (size_t) col * sizeof(float), &val, sizeof(float));
+}
+
 void ggml_cuda_ftq_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -275,18 +304,26 @@ void ggml_cuda_ftq_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         return;
     }
 
-    // Fallback for ROT_OUT_128 non-row-tile weights or unaligned pointers: decode to F32 and gather.
+    // Fallback for ROT_OUT_128 non-row-tile weights, unaligned pointers, or ne10 > UINT32_MAX:
+    // decode to F32 and run bounds-checked byte-safe gather kernel.
     ggml_cuda_pool_alloc<float> w32_alloc(ctx.pool(), (size_t) K * (size_t) N * (size_t) n_mats);
     ggml_cuda_ftq_dequant_f32(ctx, src0, w32_alloc.get());
-    const size_t nb01 = (size_t) K * sizeof(float);
-    const size_t nb02 = nb01 * (size_t) N;
-    const size_t nb03 = nb02 * (size_t) ne02;
-    get_rows_cuda(
-        w32_alloc.get(), GGML_TYPE_F32, (const int32_t *) src1->data, dst->data, GGML_TYPE_F32,
-        K, nb01, nb02, nb03,
-        ne10, ne11, ne12, src1->nb[0], src1->nb[1], src1->nb[2],
-        dst->nb[1], dst->nb[2], dst->nb[3],
-        ctx.stream());
+    const uint32_t bx = (uint32_t) std::min<int64_t>(64, K);
+    const uint32_t by = (uint32_t) std::min<int64_t>(4, 256 / bx);
+    const dim3 block(bx, by, 1);
+    const dim3 grid(
+        (uint32_t) ((K + bx - 1) / bx),
+        (uint32_t) ((ne10 + by - 1) / by),
+        (uint32_t) (ne11 * ne12));
+    ftq_get_rows_f32_checked_kernel<<<grid, block, 0, ctx.stream()>>>(
+        w32_alloc.get(),
+        (const char *) src1->data,
+        (char *) dst->data,
+        K, N, ne02,
+        ne10, ne11, ne12,
+        r2, r3,
+        src1->nb[0], src1->nb[1], src1->nb[2],
+        dst->nb[1], dst->nb[2], dst->nb[3]);
 }
 
 static ggml_cuda_ftq_state::cached_moe_table ggml_cuda_ftq_get_moe_table(
@@ -638,12 +675,15 @@ static uint32_t ggml_cuda_ftq_glu_op(const ggml_tensor * glu) {
     }
 }
 
-static bool ggml_cuda_ftq_dst_valid(const ggml_tensor * mm, const ggml_tensor * dst, int64_t out_rows) {
+static bool ggml_cuda_ftq_dst_valid(
+        const ggml_tensor * mm, const ggml_tensor * dst, int64_t out_rows, bool allow_batched_dense = false) {
     if (!dst || dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float) || !ggml_cuda_ftq_prec_acc_ok(dst)) {
         return false;
     }
     if (mm->op == GGML_OP_MUL_MAT) {
-        return dst->ne[0] == out_rows && dst->ne[1] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1;
+        const int64_t M = allow_batched_dense ? mm->ne[1] : 1;
+        return dst->ne[0] == out_rows && dst->ne[1] == M && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+               (M <= 1 || (dst->nb[1] >= (size_t) out_rows * sizeof(float) && (dst->nb[1] % sizeof(float)) == 0));
     }
     const int64_t top_k    = mm->src[2]->ne[0];
     const int64_t n_tokens = mm->src[1]->ne[2];
@@ -1035,7 +1075,7 @@ static bool ggml_cuda_ftq_resolve_packed_glu(
         allow_w8a8 = prefill_shape_ok;
         mm_ok = decode_ok || prefill_shape_ok;
     }
-    if (!mm_ok || !ggml_is_contiguous_1(mm) || !ggml_cuda_ftq_dst_valid(mm, glu, N_packed / 2)) {
+    if (!mm_ok || !ggml_is_contiguous_1(mm) || !ggml_cuda_ftq_dst_valid(mm, glu, N_packed / 2, from_views)) {
         return false;
     }
 
@@ -1065,6 +1105,10 @@ bool ggml_cuda_ftq_can_fuse_packed_glu(
 static void ggml_cuda_ftq_run_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
+    if (dst->op == GGML_OP_MUL_MAT && !ggml_cuda_ftq_allow_fp16(dst)) {
+        ggml_cuda_mul_mat_ftq(ctx, dst);
+        return;
+    }
     if (dst->op == GGML_OP_MUL_MAT && ggml_cuda_ftq_mul_mat_vec(ctx, src0, src1, dst)) {
         return;
     }
@@ -1206,7 +1250,7 @@ static bool ggml_cuda_ftq_resolve_ext_up_glu(
     }
     if (pre_mm != nullptr) {
         if (pre_mm->op != GGML_OP_MUL_MAT || !ggml_cuda_ftq_supports_op(pre_mm) ||
-            !ggml_cuda_ftq_prec_acc_ok(pre_mm) || !ggml_cuda_ftq_cacheable(pre_mm->src[0]) ||
+            !ggml_cuda_ftq_allow_fp16(pre_mm) || !ggml_cuda_ftq_cacheable(pre_mm->src[0]) ||
             pre_mm->data == nullptr ||
             pre_mm->src[0]->ne[2] != 1 || pre_mm->src[0]->ne[3] != 1 ||
             pre_mm->src[1]->ne[2] != 1 || pre_mm->src[1]->ne[3] != 1 ||
@@ -1350,7 +1394,7 @@ static bool ggml_cuda_ftq_resolve_situ(
         allow_w8a8 = prefill_shape_ok;
         mm_ok = decode_ok || prefill_shape_ok;
     }
-    if (!mm_ok || !ggml_is_contiguous_1(mm) || !ggml_cuda_ftq_dst_valid(mm, dst, N_packed / 2)) {
+    if (!mm_ok || !ggml_is_contiguous_1(mm) || !ggml_cuda_ftq_dst_valid(mm, dst, N_packed / 2, true)) {
         return false;
     }
 
@@ -1707,6 +1751,14 @@ bool ggml_cuda_ftq_prepare_graph(
         const ggml_tensor * src0 = node->src[0];
         ftq_ctx * fctx = nullptr;
         if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_GET_ROWS) {
+            if (node->op == GGML_OP_GET_ROWS) {
+                if (!node->src[1] || !node->src[1]->data || !node->data ||
+                    (((uintptr_t) node->src[1]->data & 3u) != 0u) ||
+                    (((uintptr_t) node->data & 3u) != 0u) ||
+                    node->src[1]->ne[0] > UINT32_MAX) {
+                    return false;
+                }
+            }
             const int64_t K      = src0->ne[0];
             const int64_t N      = src0->ne[1];
             const int64_t n_mats = src0->ne[2] * src0->ne[3];

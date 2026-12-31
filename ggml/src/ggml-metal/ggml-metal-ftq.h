@@ -9,19 +9,17 @@ extern "C" {
 // FTQ weights (src0) for MUL_MAT, MUL_MAT_ID and GET_ROWS
 bool ggml_metal_ftq_supports_op(const struct ggml_tensor * op);
 
-// encodes the FTQ GET_ROWS op into cmd_buf (optionally borrowing an open compute encoder)
-// returns true if dst is complete (native ftq_get_rows)
-// returns false if the weights were dequantized to F32 [K, N, ne02, ne03] in *bid_w32 and rows must be gathered from there
-bool ggml_metal_ftq_encode_get_rows(
-        ggml_metal_device_t          dev,
-        ggml_metal_cmd_buf_t         cmd_buf,
-        ggml_metal_encoder_t         enc,
-        bool                         is_concurrent,
-        const struct ggml_tensor   * op,
-        struct ggml_metal_buffer_id  bid_src0,
-        struct ggml_metal_buffer_id  bid_src1,
-        struct ggml_metal_buffer_id  bid_dst,
-        struct ggml_metal_buffer_id * bid_w32);
+// encodes the FTQ GET_ROWS op into cmd_buf (using the open compute encoder enc)
+// handles native ftq_get_rows and bounds-checked/unaligned F32 decode fallback
+void ggml_metal_ftq_encode_get_rows(
+        ggml_metal_device_t         dev,
+        ggml_metal_cmd_buf_t        cmd_buf,
+        ggml_metal_encoder_t        enc,
+        bool                        is_concurrent,
+        const struct ggml_tensor  * op,
+        struct ggml_metal_buffer_id bid_src0,
+        struct ggml_metal_buffer_id bid_src1,
+        struct ggml_metal_buffer_id bid_dst);
 
 // encodes the FTQ part of op into cmd_buf (optionally borrowing an open compute encoder)
 // returns true if dst is complete (single src1 row, fused FTQ gemv / gemm / moe)

@@ -163,6 +163,10 @@ static FtqPrefillMode parse_prefill_mode() {
 struct SidecarHeader {
     std::array<uint8_t, 64> bytes{};
     uint64_t valid_mask = 0; // bit i == byte i populated
+    bool parsed = false;
+    bool parsed_ok = false;
+    size_t parsed_max_bytes = 0;
+    ftq_format parsed_fmt{};
 };
 
 struct TensorKey {
@@ -221,6 +225,7 @@ struct MoeEntry {
     size_t     span = 0;
     uint32_t   caps = 0;
     ftq_format fmt{};
+    bool       any_row_tile = false;
 };
 
 struct HostWeight {
@@ -369,6 +374,9 @@ static void record_header_bytes_locked(
         for (size_t i = dst_idx; i < dst_idx + len; ++i) {
             entry.valid_mask |= (uint64_t(1) << i);
         }
+        entry.parsed = false;
+        entry.parsed_ok = false;
+        entry.parsed_max_bytes = 0;
     }
 }
 
@@ -519,6 +527,9 @@ static void read_hdr64(
         SidecarHeader & entry = ds->headers[vk_buf][hdr_off];
         std::memcpy(entry.bytes.data(), out_hdr, 64u);
         entry.valid_mask = UINT64_MAX;
+        entry.parsed = false;
+        entry.parsed_ok = false;
+        entry.parsed_max_bytes = 0;
     }
 }
 
@@ -548,24 +559,28 @@ static bool try_peek_cached_ftq_format(
                               static_cast<size_t>(i02) * src0->nb[2] +
                               static_cast<size_t>(i03) * src0->nb[3];
     const VkBuffer vk_buf = static_cast<VkBuffer>(dev_buf->buffer);
-    std::array<uint8_t, 64> hdr{};
-    {
-        std::lock_guard<std::mutex> lock(ds->mtx);
-        auto it = ds->headers.find(vk_buf);
-        if (it == ds->headers.end()) {
-            return false;
-        }
-        auto hit = it->second.find(slice_off0);
-        if (hit == it->second.end() || hit->second.valid_mask != UINT64_MAX) {
-            return false;
-        }
-        hdr = hit->second.bytes;
-    }
-    ftq_blob_layout lay{};
-    if (ftq_blob_parse_header_bounded(hdr.data(), static_cast<uint64_t>(src0->nb[2]), &lay) != FTQ_OK) {
+    const size_t max_bytes = static_cast<size_t>(src0->nb[2]);
+    std::lock_guard<std::mutex> lock(ds->mtx);
+    auto it = ds->headers.find(vk_buf);
+    if (it == ds->headers.end()) {
         return false;
     }
-    *out_fmt = lay.fmt;
+    auto hit = it->second.find(slice_off0);
+    if (hit == it->second.end() || hit->second.valid_mask != UINT64_MAX) {
+        return false;
+    }
+    SidecarHeader & entry = hit->second;
+    if (!entry.parsed || entry.parsed_max_bytes != max_bytes) {
+        ftq_blob_layout lay{};
+        entry.parsed = true;
+        entry.parsed_max_bytes = max_bytes;
+        entry.parsed_ok = (ftq_blob_parse_header_bounded(entry.bytes.data(), static_cast<uint64_t>(max_bytes), &lay) == FTQ_OK);
+        entry.parsed_fmt = entry.parsed_ok ? lay.fmt : ftq_format{};
+    }
+    if (!entry.parsed_ok) {
+        return false;
+    }
+    *out_fmt = entry.parsed_fmt;
     return true;
 }
 
@@ -787,11 +802,15 @@ static std::shared_ptr<ftq_moe_table> get_ftq_moe_table(
 
     std::vector<uint8_t> headers(static_cast<size_t>(n_slots) * 64u);
     ftq_format first_fmt{};
+    bool any_row_tile = false;
     for (uint32_t e = 0; e < n_slots; ++e) {
         uint8_t * hp = headers.data() + static_cast<size_t>(e) * 64u;
         read_hdr64(ctx, subctx, ds, blob_vk_buf, blob_off + static_cast<size_t>(e) * blob_stride, hp);
         const ftq_blob_layout lay = parse_and_validate_hdr64(
             hp, blob_stride, expected_cols, expected_rows, "FTQ MoE blob", e);
+        if ((lay.fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) {
+            any_row_tile = true;
+        }
         if (e == 0u) {
             first_fmt = lay.fmt;
         }
@@ -837,7 +856,7 @@ static std::shared_ptr<ftq_moe_table> get_ftq_moe_table(
 
     std::shared_ptr<ftq_moe_table> handle(raw, ftq_moe_table_destroy);
     if (cache) {
-        ds->moe_tables[key] = MoeEntry{handle, expected_cols, expected_rows, total_span, minfo.caps, first_fmt};
+        ds->moe_tables[key] = MoeEntry{handle, expected_cols, expected_rows, total_span, minfo.caps, first_fmt, any_row_tile};
     }
     if (out_caps) {
         *out_caps = minfo.caps;
@@ -1311,6 +1330,21 @@ static bool vk_ftq_fused_mm_ok(const ggml_backend_vk_context * ctx, const ggml_t
             (src0->nb[2] & 7u) != 0u) {
             return false;
         }
+        ggml_backend_buffer_t b = src0->view_src ? src0->view_src->buffer : src0->buffer;
+        if (b && ggml_backend_buffer_is_vk(b)) {
+            auto * bctx = static_cast<ggml_backend_vk_buffer_context *>(b->context);
+            const vk_buffer & dev_buf = bctx->dev_buffer;
+            FtqVkDeviceState * ds = dev_buf ? get_device_state(ctx->device.get(), false) : nullptr;
+            if (ds) {
+                const size_t base_off = vk_tensor_offset(src0) + src0->view_offs;
+                const MoeKey key{static_cast<VkBuffer>(dev_buf->buffer), base_off, static_cast<size_t>(src0->nb[2]), static_cast<uint32_t>(src0->ne[2])};
+                std::lock_guard<std::mutex> lock(ds->mtx);
+                auto it = ds->moe_tables.find(key);
+                if (it != ds->moe_tables.end()) {
+                    return !it->second.any_row_tile;
+                }
+            }
+        }
     }
     for (int64_t s = 0; s < n_slices; ++s) {
         ftq_format fmt{};
@@ -1634,31 +1668,35 @@ static bool vk_ftq_match_moe_weighted_reduce(const ggml_backend_vk_context * ctx
     }
     ops[n_ops++] = GGML_OP_MUL;
     const ggml_tensor * views[31];
+    bool view_used[31] = {};
     int n_views = 0;
     const ggml_tensor * last = nullptr;
     int n_adds = 0;
     while (k < cgraph->n_nodes && n_ops < 31) {
         const ggml_tensor * t = node(k);
         if (t->op == GGML_OP_VIEW && t->src[0] == mul) {
-            views[n_views++] = t;
-            ops[n_ops++] = GGML_OP_VIEW;
-            ++k;
+            views[n_views] = t;
             if (!last) {
                 last = t;
+                view_used[n_views] = true;
             }
+            ++n_views;
+            ops[n_ops++] = GGML_OP_VIEW;
+            ++k;
             continue;
         }
         if (t->op == GGML_OP_ADD && t->type == GGML_TYPE_F32 && last != nullptr) {
-            // Find which view is paired with `last`.
+            // Find which unused view is paired with `last`.
             const ggml_tensor * v_other = (t->src[0] == last) ? t->src[1] : (t->src[1] == last) ? t->src[0] : nullptr;
-            bool is_mul_view = false;
+            int match_vi = -1;
             for (int vi = 0; vi < n_views; ++vi) {
-                if (views[vi] == v_other) {
-                    is_mul_view = true;
+                if (!view_used[vi] && views[vi] == v_other) {
+                    match_vi = vi;
                     break;
                 }
             }
-            if (is_mul_view) {
+            if (match_vi >= 0) {
+                view_used[match_vi] = true;
                 last = t;
                 ops[n_ops++] = GGML_OP_ADD;
                 ++n_adds;
@@ -1671,6 +1709,11 @@ static bool vk_ftq_match_moe_weighted_reduce(const ggml_backend_vk_context * ctx
     const int n_used = n_views;
     if (n_used < 2 || n_used != mm->ne[1] || n_adds != n_used - 1) {
         return false;
+    }
+    for (int e = 0; e < n_used; ++e) {
+        if (!view_used[e]) {
+            return false;
+        }
     }
     const int64_t N        = mm->src[0]->ne[1];
     const int64_t top_k    = mm->ne[1];
@@ -1695,7 +1738,16 @@ static bool vk_ftq_match_moe_weighted_reduce(const ggml_backend_vk_context * ctx
     if (maybe_res_add && n_ops < 31 && maybe_res_add->op == GGML_OP_ADD && maybe_res_add->type == GGML_TYPE_F32 &&
         (maybe_res_add->src[0] == last) != (maybe_res_add->src[1] == last)) {
         const ggml_tensor * cand_res = (maybe_res_add->src[0] == last) ? maybe_res_add->src[1] : maybe_res_add->src[0];
-        if (cand_res && cand_res->type == GGML_TYPE_F32 && ggml_are_same_shape(cand_res, last) &&
+        bool res_is_interior = false;
+        for (const ggml_tensor * rt = cand_res; rt != nullptr && !res_is_interior; rt = rt->view_src) {
+            for (int gi = 0; gi < n_ops; ++gi) {
+                if (rt == cgraph->nodes[i + gi]) {
+                    res_is_interior = true;
+                    break;
+                }
+            }
+        }
+        if (!res_is_interior && cand_res && cand_res->type == GGML_TYPE_F32 && ggml_are_same_shape(cand_res, last) &&
             cand_res->nb[0] == sizeof(float) &&
             (n_tokens <= 1 || (cand_res->nb[1] >= static_cast<size_t>(N) * sizeof(float) && (cand_res->nb[1] & 3u) == 0u))) {
             ops[n_ops] = GGML_OP_ADD;
@@ -1778,6 +1830,9 @@ static bool vk_ftq_finalize_fusion(
     };
     for (int k = 0; k <= f.skip; ++k) {
         const ggml_tensor * n = cgraph->nodes[node_idx + k];
+        if (n->op == GGML_OP_VIEW) {
+            continue;
+        }
         if ((f.up_bias && n != f.pre_mm && aliases_node(f.up_bias, n)) ||
             (f.gate_bias && aliases_node(f.gate_bias, n))) {
             return false;
@@ -2001,12 +2056,24 @@ bool ggml_vk_ftq_match_fusion(
         }
     }
     // 7. EXT_UP_GLU with VIEW+CONT: { MUL_MAT, VIEW, CONT, GLU } (skip = 3)
-    if (op == GGML_OP_MUL_MAT &&
-        ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_GLU }, { node_idx + 3 })) {
+    // Allow vw->view_src to reference an external tensor computed earlier in the graph
+    // (ggml_can_fuse_subgraph rejects non-constant external view sources).
+    if (op == GGML_OP_MUL_MAT && node_idx + 3 < cgraph->n_nodes) {
         const ggml_tensor * vw = cgraph->nodes[node_idx + 1];
         const ggml_tensor * c  = cgraph->nodes[node_idx + 2];
         ggml_tensor * glu      = cgraph->nodes[node_idx + 3];
-        if (glu->src[0] == first && glu->src[1] == c &&
+        if (vw->op == GGML_OP_VIEW && c->op == GGML_OP_CONT && glu->op == GGML_OP_GLU &&
+            (first->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+            (vw->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+            (c->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+            (glu->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+            (first->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            (vw->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            (c->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            ggml_node_get_use_count(cgraph, node_idx) == 1 &&
+            ggml_node_get_use_count(cgraph, node_idx + 1) == 1 &&
+            ggml_node_get_use_count(cgraph, node_idx + 2) == 1 &&
+            glu->src[0] == first && glu->src[1] == c &&
             c->src[0] == vw && c->type == GGML_TYPE_F32 && ggml_are_same_shape(c, vw)) {
             out = {};
             out.kind    = ggml_vk_ftq_fusion::EXT_UP_GLU;
@@ -2468,196 +2535,40 @@ void ggml_vk_ftq_get_rows(
     }
 
     if (needs_f32_decode_fallback) {
-        const size_t slice_f32_bytes = static_cast<size_t>(K) * static_cast<size_t>(N) * sizeof(float);
-        const uint64_t total_f32_bytes = static_cast<uint64_t>(ne02 * ne03) * slice_f32_bytes;
-        const uint64_t max_ssbo = ctx->device->properties.limits.maxStorageBufferRange;
-        const uint64_t align_slack = (ctx->device->properties.limits.minStorageBufferOffsetAlignment > 1u)
-            ? (ctx->device->properties.limits.minStorageBufferOffsetAlignment - 1u)
-            : 0u;
-        const uint64_t max_ssbo_aligned = (max_ssbo > align_slack) ? (max_ssbo - align_slack) : 0u;
+        // ggml_vk_get_rows (get_rows.comp) has no bounds check on row IDs, so route
+        // ROT_OUT_128 / unsupported / host-fallback GET_ROWS through CPU ftq_get_rows
+        // to preserve zero-fill OOB semantics.
+        sync_ctx_for_host_read(ctx, &subctx);
+        ftq_ctx * cpu_ctx = get_host_cpu_ctx();
+        const ftq_cmd cpu_cmd = ftq_cmd_cpu(nullptr, nullptr, 0u, ftq_buf_null());
+        std::vector<int32_t> ids_host(ne10);
+        std::vector<float> out_host(static_cast<size_t>(ne10) * static_cast<size_t>(K));
+        for (int64_t i03 = 0; i03 < ne03; ++i03) {
+            for (int64_t i02 = 0; i02 < ne02; ++i02) {
+                const size_t slice_off0 = off0 + static_cast<size_t>(i02) * src0->nb[2] + static_cast<size_t>(i03) * src0->nb[3];
+                const auto host = get_host_weight(get_device_state(ctx->device.get(), true), buf0, slice_off0, blob_bytes, K, N, cache);
+                const ftq_weight * host_w = host->weight.get();
 
-        ftq_ctx * fctx = get_or_create_vk_ftq_ctx(ctx->device);
-        size_t dec_ws = 0;
-        size_t max_ws_bytes = 0;
-        bool decode_ok = !test_host_fallback();
-        for (const auto & wt : slice_wts) {
-            ftq_decode_op dop{};
-            ftq_decode_op_init(&dop);
-            dop.dst_dtype            = FTQ_DTYPE_F32;
-            dop.domain               = FTQ_DOMAIN_LOGICAL;
-            dop.flags                = FTQ_DECODE_DEFAULT;
-            dop.dst_row_stride_bytes = static_cast<uint64_t>(K) * sizeof(float);
+                for (int64_t i12 = i03 * r3; i12 < std::min(ne12, (i03 + 1) * r3); ++i12) {
+                    for (int64_t i11 = i02 * r2; i11 < std::min(ne11, (i02 + 1) * r2); ++i11) {
+                        const size_t slice_off1 = off1 + static_cast<size_t>(i11) * src1->nb[1] + static_cast<size_t>(i12) * src1->nb[2];
+                        const size_t slice_offd = offd + static_cast<size_t>(i11) * dst->nb[2] + static_cast<size_t>(i12) * dst->nb[3];
+                        ggml_vk_buffer_read(buf1, slice_off1, ids_host.data(), ids_span);
 
-            ftq_op_check_arg arg{};
-            ftq_op_check_arg_init(&arg, FTQ_OP_DECODE);
-            arg.weight  = wt.get();
-            arg.op_desc = &dop;
+                        ftq_get_rows_op gop{};
+                        ftq_get_rows_op_init(&gop);
+                        gop.row_ids              = ftq_buf_ptr(ids_host.data(), static_cast<uint64_t>(ne10) * sizeof(int32_t));
+                        gop.n_rows               = ne10;
+                        gop.dst                  = ftq_buf_ptr(out_host.data(), static_cast<uint64_t>(ne10) * static_cast<uint64_t>(K) * sizeof(float));
+                        gop.dst_row_stride_bytes = static_cast<uint64_t>(K) * sizeof(float);
+                        gop.dst_dtype            = FTQ_DTYPE_F32;
+                        gop.flags                = FTQ_GET_ROWS_DEFAULT;
+                        ftq_vk_check(
+                            ftq_get_rows(cpu_ctx, &cpu_cmd, host_w, &gop),
+                            "ftq_get_rows(host_fallback)");
 
-            ftq_op_requirements req{};
-            ftq_op_requirements_init(&req);
-            ftq_vk_check(ftq_op_check(fctx, &arg, &req), "ftq_op_check(FTQ_OP_DECODE)");
-            if (req.supported == 0u) {
-                decode_ok = false;
-                break;
-            }
-            GGML_ASSERT(req.scratch_bytes <= SIZE_MAX - req.scratch_align);
-            max_ws_bytes = std::max(max_ws_bytes, static_cast<size_t>(req.scratch_bytes));
-            if (req.scratch_bytes > 0) {
-                dec_ws = std::max(dec_ws, static_cast<size_t>(req.scratch_bytes + req.scratch_align));
-            }
-        }
-
-        if (decode_ok && total_f32_bytes <= max_ssbo_aligned && max_ws_bytes <= max_ssbo_aligned) {
-            if (ctx->prealloc_size_x < total_f32_bytes) {
-                ctx->prealloc_size_x = static_cast<size_t>(total_f32_bytes);
-                ggml_vk_preallocate_buffers(ctx, subctx);
-            }
-            ftq_vk_encoder * dec_enc = begin_ftq_encoder(ctx, subctx, cs, dec_ws);
-            const ftq_cmd dec_cmd = ftq_cmd_vulkan(dec_enc, ftq_buf_null());
-            const VkBuffer vk_pre = static_cast<VkBuffer>(ctx->prealloc_x->buffer);
-            for (int64_t s = 0; s < ne02 * ne03; ++s) {
-                ftq_decode_op dop{};
-                ftq_decode_op_init(&dop);
-                dop.dst                  = ftq_buf_vk(vk_pre, static_cast<size_t>(s) * slice_f32_bytes, slice_f32_bytes);
-                dop.dst_row_stride_bytes = static_cast<uint64_t>(K) * sizeof(float);
-                dop.dst_dtype            = FTQ_DTYPE_F32;
-                dop.domain               = FTQ_DOMAIN_LOGICAL;
-                dop.flags                = FTQ_DECODE_DEFAULT;
-                ftq_vk_check(
-                    ftq_decode(fctx, &dec_cmd, slice_wts[static_cast<size_t>(s)].get(), &dop),
-                    "ftq_decode(get_rows_f32)");
-            }
-            end_ftq_encoder(ctx, subctx, dec_enc);
-
-            std::string tmp_name = "ftq_prealloc_get_rows_f32";
-            ggml_backend_vk_buffer_context fake_bctx(ctx->device, vk_buffer(ctx->prealloc_x), tmp_name);
-            ggml_backend_buffer fake_buf{};
-            fake_buf.buft = &ctx->device->buffer_type;
-            fake_buf.context = &fake_bctx;
-            fake_buf.size = ctx->prealloc_x->size;
-
-            ggml_tensor src0_f32{};
-            src0_f32.type = GGML_TYPE_F32;
-            src0_f32.buffer = &fake_buf;
-            src0_f32.data = vk_ptr_base;
-            src0_f32.ne[0] = K;
-            src0_f32.ne[1] = N;
-            src0_f32.ne[2] = ne02;
-            src0_f32.ne[3] = ne03;
-            src0_f32.nb[0] = sizeof(float);
-            src0_f32.nb[1] = src0_f32.nb[0] * static_cast<size_t>(K);
-            src0_f32.nb[2] = src0_f32.nb[1] * static_cast<size_t>(N);
-            src0_f32.nb[3] = src0_f32.nb[2] * static_cast<size_t>(ne02);
-
-            ggml_vk_get_rows(ctx, subctx, &src0_f32, src1, dst);
-            ctx->prealloc_x_need_sync = true;
-        } else if (decode_ok && slice_f32_bytes <= max_ssbo_aligned && max_ws_bytes <= max_ssbo_aligned) {
-            if (ctx->prealloc_size_x < slice_f32_bytes) {
-                ctx->prealloc_size_x = slice_f32_bytes;
-                ggml_vk_preallocate_buffers(ctx, subctx);
-            }
-            const VkBuffer vk_pre = static_cast<VkBuffer>(ctx->prealloc_x->buffer);
-            std::string tmp_name = "ftq_prealloc_get_rows_f32_slice";
-            ggml_backend_vk_buffer_context fake_bctx(ctx->device, vk_buffer(ctx->prealloc_x), tmp_name);
-            ggml_backend_buffer fake_buf{};
-            fake_buf.buft = &ctx->device->buffer_type;
-            fake_buf.context = &fake_bctx;
-            fake_buf.size = ctx->prealloc_x->size;
-
-            ggml_tensor src0_f32{};
-            src0_f32.type = GGML_TYPE_F32;
-            src0_f32.buffer = &fake_buf;
-            src0_f32.data = vk_ptr_base;
-            src0_f32.ne[0] = K;
-            src0_f32.ne[1] = N;
-            src0_f32.ne[2] = 1;
-            src0_f32.ne[3] = 1;
-            src0_f32.nb[0] = sizeof(float);
-            src0_f32.nb[1] = src0_f32.nb[0] * static_cast<size_t>(K);
-            src0_f32.nb[2] = src0_f32.nb[1] * static_cast<size_t>(N);
-            src0_f32.nb[3] = src0_f32.nb[2];
-
-            for (int64_t i03 = 0; i03 < ne03; ++i03) {
-                for (int64_t i02 = 0; i02 < ne02; ++i02) {
-                    const size_t s = static_cast<size_t>(i03 * ne02 + i02);
-                    ftq_vk_encoder * dec_enc = begin_ftq_encoder(ctx, subctx, cs, dec_ws);
-                    const ftq_cmd dec_cmd = ftq_cmd_vulkan(dec_enc, ftq_buf_null());
-                    ftq_decode_op dop{};
-                    ftq_decode_op_init(&dop);
-                    dop.dst                  = ftq_buf_vk(vk_pre, 0u, slice_f32_bytes);
-                    dop.dst_row_stride_bytes = static_cast<uint64_t>(K) * sizeof(float);
-                    dop.dst_dtype            = FTQ_DTYPE_F32;
-                    dop.domain               = FTQ_DOMAIN_LOGICAL;
-                    dop.flags                = FTQ_DECODE_DEFAULT;
-                    ftq_vk_check(
-                        ftq_decode(fctx, &dec_cmd, slice_wts[s].get(), &dop),
-                        "ftq_decode(get_rows_slice)");
-                    end_ftq_encoder(ctx, subctx, dec_enc);
-
-                    for (int64_t i12 = i03 * r3; i12 < std::min(ne12, (i03 + 1) * r3); ++i12) {
-                        for (int64_t i11 = i02 * r2; i11 < std::min(ne11, (i02 + 1) * r2); ++i11) {
-                            const size_t rel1 = static_cast<size_t>(i11) * src1->nb[1] + static_cast<size_t>(i12) * src1->nb[2];
-                            ggml_tensor src1_v = *src1;
-                            src1_v.ne[1] = 1;
-                            src1_v.ne[2] = 1;
-                            src1_v.ne[3] = 1;
-                            src1_v.view_src = const_cast<ggml_tensor *>(src1->view_src ? src1->view_src : src1);
-                            src1_v.view_offs = src1->view_offs + rel1;
-                            if (src1_v.data != nullptr) {
-                                src1_v.data = static_cast<char *>(src1->data) + rel1;
-                            }
-
-                            const size_t reld = static_cast<size_t>(i11) * dst->nb[2] + static_cast<size_t>(i12) * dst->nb[3];
-                            ggml_tensor dst_v = *dst;
-                            dst_v.ne[2] = 1;
-                            dst_v.ne[3] = 1;
-                            dst_v.view_src = dst->view_src ? dst->view_src : dst;
-                            dst_v.view_offs = dst->view_offs + reld;
-                            if (dst_v.data != nullptr) {
-                                dst_v.data = static_cast<char *>(dst->data) + reld;
-                            }
-
-                            ggml_vk_get_rows(ctx, subctx, &src0_f32, &src1_v, &dst_v);
-                            ggml_vk_sync_buffers(ctx, subctx);
-                        }
-                    }
-                    ctx->prealloc_x_need_sync = true;
-                }
-            }
-        } else {
-            // Single-slice decoded F32 table exceeds maxStorageBufferRange: gather requested rows on host via ftq_get_rows
-            sync_ctx_for_host_read(ctx, &subctx);
-            ftq_ctx * cpu_ctx = get_host_cpu_ctx();
-            const ftq_cmd cpu_cmd = ftq_cmd_cpu(nullptr, nullptr, 0u, ftq_buf_null());
-            std::vector<int32_t> ids_host(ne10);
-            std::vector<float> out_host(static_cast<size_t>(ne10) * static_cast<size_t>(K));
-            for (int64_t i03 = 0; i03 < ne03; ++i03) {
-                for (int64_t i02 = 0; i02 < ne02; ++i02) {
-                    const size_t slice_off0 = off0 + static_cast<size_t>(i02) * src0->nb[2] + static_cast<size_t>(i03) * src0->nb[3];
-                    const auto host = get_host_weight(get_device_state(ctx->device.get(), true), buf0, slice_off0, blob_bytes, K, N, cache);
-                    const ftq_weight * host_w = host->weight.get();
-
-                    for (int64_t i12 = i03 * r3; i12 < std::min(ne12, (i03 + 1) * r3); ++i12) {
-                        for (int64_t i11 = i02 * r2; i11 < std::min(ne11, (i02 + 1) * r2); ++i11) {
-                            const size_t slice_off1 = off1 + static_cast<size_t>(i11) * src1->nb[1] + static_cast<size_t>(i12) * src1->nb[2];
-                            const size_t slice_offd = offd + static_cast<size_t>(i11) * dst->nb[2] + static_cast<size_t>(i12) * dst->nb[3];
-                            ggml_vk_buffer_read(buf1, slice_off1, ids_host.data(), ids_span);
-
-                            ftq_get_rows_op gop{};
-                            ftq_get_rows_op_init(&gop);
-                            gop.row_ids              = ftq_buf_ptr(ids_host.data(), static_cast<uint64_t>(ne10) * sizeof(int32_t));
-                            gop.n_rows               = ne10;
-                            gop.dst                  = ftq_buf_ptr(out_host.data(), static_cast<uint64_t>(ne10) * static_cast<uint64_t>(K) * sizeof(float));
-                            gop.dst_row_stride_bytes = static_cast<uint64_t>(K) * sizeof(float);
-                            gop.dst_dtype            = FTQ_DTYPE_F32;
-                            gop.flags                = FTQ_GET_ROWS_DEFAULT;
-                            ftq_vk_check(
-                                ftq_get_rows(cpu_ctx, &cpu_cmd, host_w, &gop),
-                                "ftq_get_rows(host_fallback)");
-
-                            const size_t row_bytes = static_cast<size_t>(K) * sizeof(float);
-                            ggml_vk_buffer_write_2d(bufd, slice_offd, out_host.data(), row_bytes, dst->nb[1], row_bytes, ne10);
-                        }
+                        const size_t row_bytes = static_cast<size_t>(K) * sizeof(float);
+                        ggml_vk_buffer_write_2d(bufd, slice_offd, out_host.data(), row_bytes, dst->nb[1], row_bytes, ne10);
                     }
                 }
             }
@@ -2725,6 +2636,7 @@ void ggml_vk_ftq_mul_mat(
         (pmode == FtqPrefillMode::Dequant || (pmode == FtqPrefillMode::Auto && B >= 32));
 
     bool use_dequant = dequant_candidate;
+    uint32_t caps0 = 0;
     std::vector<std::shared_ptr<ftq_weight>> prefill_wts;
     if (dequant_candidate) {
         prefill_wts.reserve(static_cast<size_t>(ne02 * ne03));
@@ -2732,7 +2644,8 @@ void ggml_vk_ftq_mul_mat(
             for (int64_t i02 = 0; i02 < ne02; ++i02) {
                 const size_t slice_off0 = off0 + static_cast<size_t>(i02) * src0->nb[2] + static_cast<size_t>(i03) * src0->nb[3];
                 ftq_format fmt{};
-                prefill_wts.push_back(get_ftq_weight(ctx, &subctx, cs, buf0, slice_off0, blob_bytes, K, N, cache, &fmt));
+                uint32_t * out_caps = (ne02 == 1 && ne03 == 1 && i02 == 0 && i03 == 0) ? &caps0 : nullptr;
+                prefill_wts.push_back(get_ftq_weight(ctx, &subctx, cs, buf0, slice_off0, blob_bytes, K, N, cache, &fmt, out_caps));
                 if ((fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) {
                     use_dequant = false;
                 }
@@ -2839,15 +2752,12 @@ void ggml_vk_ftq_mul_mat(
         for (int64_t i03 = 0; i03 < ne03; ++i03) {
             for (int64_t i02 = 0; i02 < ne02; ++i02) {
                 const size_t slice_off0 = off0 + static_cast<size_t>(i02) * src0->nb[2] + static_cast<size_t>(i03) * src0->nb[3];
-                prefill_wts.push_back(get_ftq_weight(ctx, &subctx, cs, buf0, slice_off0, blob_bytes, K, N, cache));
+                uint32_t * out_caps = (ne02 == 1 && ne03 == 1 && i02 == 0 && i03 == 0) ? &caps0 : nullptr;
+                prefill_wts.push_back(get_ftq_weight(ctx, &subctx, cs, buf0, slice_off0, blob_bytes, K, N, cache, nullptr, out_caps));
             }
         }
     }
 
-    uint32_t caps0 = 0;
-    if (ne02 == 1 && ne03 == 1) {
-        (void) get_ftq_weight(ctx, &subctx, cs, buf0, off0, blob_bytes, K, N, cache, nullptr, &caps0);
-    }
     const bool allow_w8a8 = (B >= 16) && (ne02 == 1 && ne03 == 1) && (caps0 & FTQ_WEIGHT_CAP_W8A8_ELIGIBLE) != 0u;
     const uint32_t prec_flags = ggml_vk_ftq_prec_flags(mm_dst, allow_w8a8);
 
