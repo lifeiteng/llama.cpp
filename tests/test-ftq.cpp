@@ -934,23 +934,34 @@ static bool test_gpu_f32_prec_contract(const backend_run & br, const ftq_case & 
         for (int64_t b = 0; b < B; ++b) {
             x[b * K + (b * 17 + 5) % K] = 25.0f;
         }
-        std::vector<float> ref_pre(N * B), ref_gate(N * B), ref_glu(N * B);
+        std::vector<float> ref_pre(N * B), gate_ref_out(N * B), ref_glu(N * B);
         for (int64_t b = 0; b < B; ++b) {
             TEST_ASSERT(test_ftq_gemv_f32(&t, x.data() + b * K, ref_pre.data() + b * N) == FTQ_OK, "ref pre gemv");
-            TEST_ASSERT(test_ftq_gemv_f32(&t, x.data() + b * K, ref_gate.data() + b * N) == FTQ_OK, "ref gate gemv");
-        }
-        for (size_t i = 0; i < ref_glu.size(); ++i) {
-            ref_glu[i] = (ref_gate[i] / (1.0f + std::exp(-ref_gate[i]))) * ref_pre[i];
         }
         char label[256];
         snprintf(label, sizeof(label), "%-8s PREC_F32(ext_up pre_mm) %-14s B=%" PRId64, br.name, c.name.c_str(), B);
         ggml_init_params ip = { ggml_tensor_overhead() * 24 + ggml_graph_overhead(), nullptr, true };
         ggml_context * ctx_w = ggml_init(ip);
+        ggml_context * ctx_g = ggml_init(ip);
         ggml_context * ctx   = ggml_init(ip);
         ggml_tensor * tw = ftq_new_tensor(ctx_w, c);
         ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
         ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         ggml_backend_tensor_set(tw, c.data.data(), 0, c.data.size());
+        // Match default-precision gate on this backend (CUDA may use W8A8 at B=160).
+        ggml_tensor * tx_g      = ggml_new_tensor_2d(ctx_g, GGML_TYPE_F32, K, B);
+        ggml_tensor * gate_only = ggml_mul_mat(ctx_g, tw, tx_g);
+        ggml_backend_buffer_t buf_g = ggml_backend_alloc_ctx_tensors(ctx_g, br.backend);
+        ggml_backend_tensor_set(tx_g, x.data(), 0, x.size() * sizeof(float));
+        ggml_cgraph * gf_g = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf_g, gate_only);
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf_g) == GGML_STATUS_SUCCESS, "%s: gate ref compute failed", label);
+        ggml_backend_tensor_get(gate_only, gate_ref_out.data(), 0, gate_ref_out.size() * sizeof(float));
+        ggml_backend_buffer_free(buf_g);
+        ggml_free(ctx_g);
+        for (size_t i = 0; i < ref_glu.size(); ++i) {
+            ref_glu[i] = (gate_ref_out[i] / (1.0f + std::exp(-gate_ref_out[i]))) * ref_pre[i];
+        }
         ggml_tensor * tx     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, B);
         ggml_tensor * gate   = ggml_mul_mat(ctx, tw, tx);
         ggml_tensor * pre_mm = ggml_mul_mat(ctx, tw, tx);
@@ -1742,7 +1753,8 @@ static bool test_get_rows(const backend_run & br, const ftq_case & c, bool resid
         ggml_tensor * tid_base = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nu + 1);
         ggml_tensor * tid_unaligned = ggml_view_1d(ctx, tid_base, nu, 1);
         ggml_tensor * gr_u = ggml_get_rows(ctx, tw2, tid_unaligned);
-        if (ggml_backend_supports_op(br.backend, gr_u)) {
+        TEST_ASSERT(ggml_backend_supports_op(br.backend, gr_u), "%s unaligned GET_ROWS unsupported", br.name);
+        {
             ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
             ggml_backend_tensor_set(tid_base, raw_ids.data(), 0, raw_ids.size());
             ggml_cgraph * gf = ggml_new_graph(ctx);

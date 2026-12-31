@@ -2344,7 +2344,8 @@ void ggml_vk_ftq_compute_fused(
         GGML_ASSERT(tight_3d_span(static_cast<size_t>(out_rows) * sizeof(float), 1, 0, B, f.dst->nb[1], 1, 0, &y_span));
         const bool allow_w8a8 = (B >= 16) &&
             (caps_up & FTQ_WEIGHT_CAP_W8A8_ELIGIBLE) != 0u &&
-            (!wt_gate || (caps_gate & FTQ_WEIGHT_CAP_W8A8_ELIGIBLE) != 0u);
+            (!wt_gate || (caps_gate & FTQ_WEIGHT_CAP_W8A8_ELIGIBLE) != 0u) &&
+            (!f.gate || ggml_prec_get_src(f.gate, 1) != GGML_PREC_F16);
 
         ftq_linear_op lop{};
         ftq_linear_op_init(&lop);
@@ -2402,7 +2403,8 @@ void ggml_vk_ftq_compute_fused(
     const uint32_t max_chunk_tokens = std::max<uint32_t>(1u, max_wg_y / top_k);
     const bool allow_w8a8 = (static_cast<uint64_t>(n_tokens) * top_k >= 16u) &&
         (caps_up & FTQ_MOE_CAP_W8A8_ELIGIBLE) != 0u &&
-        (!tbl_gate || (caps_gate & FTQ_MOE_CAP_W8A8_ELIGIBLE) != 0u);
+        (!tbl_gate || (caps_gate & FTQ_MOE_CAP_W8A8_ELIGIBLE) != 0u) &&
+        (!f.gate || ggml_prec_get_src(f.gate, 1) != GGML_PREC_F16);
     const uint32_t prec_flags = ggml_vk_ftq_prec_flags(f.up, allow_w8a8);
     ftq_ctx * fctx = get_or_create_vk_ftq_ctx(ctx->device);
 
