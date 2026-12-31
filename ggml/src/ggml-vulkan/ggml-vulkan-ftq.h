@@ -31,6 +31,19 @@ bool ggml_vk_ftq_can_fuse(
     int node_idx,
     std::initializer_list<enum ggml_op> ops);
 
+bool ggml_vk_ftq_match_fusion(
+    const ggml_backend_vk_context * ctx,
+    const struct ggml_cgraph * cgraph,
+    int node_idx,
+    ggml_vk_ftq_fusion & out);
+
+void ggml_vk_ftq_compute_fused(
+    ggml_backend_vk_context * ctx,
+    vk_context & subctx,
+    const struct ggml_cgraph * cgraph,
+    int node_idx,
+    ggml_vk_ftq_f16_matmul_fn f16_matmul);
+
 void ggml_vk_ftq_get_rows(
     ggml_backend_vk_context * ctx,
     vk_context & subctx,

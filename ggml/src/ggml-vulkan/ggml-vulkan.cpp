@@ -10297,11 +10297,15 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
 
 #ifdef GGML_USE_FTQ
     if (src0->type == GGML_TYPE_FTQ) {
+        auto f16_mm = +[](ggml_backend_vk_context * c, vk_context & s, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * d, bool split_m) {
+            (void) ggml_vk_mul_mat_q_f16(c, s, a, b, d, split_m);
+        };
+        if (ctx->ftq_fusion.kind != ggml_vk_ftq_fusion::NONE) {
+            ggml_vk_ftq_compute_fused(ctx, subctx, cgraph, node_idx, f16_mm);
+            return;
+        }
         // ggml_vk_mul_mat_q_f16 only returns true when FP8 weight scaling is folded; FTQ passes F16.
-        ggml_vk_ftq_mul_mat(ctx, subctx, cgraph, node_idx,
-            +[](ggml_backend_vk_context * c, vk_context & s, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * d, bool split_m) {
-                (void) ggml_vk_mul_mat_q_f16(c, s, a, b, d, split_m);
-            });
+        ggml_vk_ftq_mul_mat(ctx, subctx, cgraph, node_idx, f16_mm);
         return;
     }
 #endif
@@ -11497,6 +11501,10 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
     VK_LOG_DEBUG("ggml_vk_mul_mat_id(" << src0 << ", " << src1 << ", " << src2 << ", " << dst << ")");
 #ifdef GGML_USE_FTQ
     if (src0->type == GGML_TYPE_FTQ) {
+        if (ctx->ftq_fusion.kind != ggml_vk_ftq_fusion::NONE) {
+            ggml_vk_ftq_compute_fused(ctx, subctx, cgraph, node_idx, nullptr);
+            return;
+        }
         ggml_vk_ftq_mul_mat_id(ctx, subctx, cgraph, node_idx, ggml_vk_ftq_fallback_mul_mat_id_f32);
         return;
     }
@@ -19553,9 +19561,38 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_hc_post_gate = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         ctx->fused_moe = VK_MOE_NONE;
+#ifdef GGML_USE_FTQ
+        ctx->ftq_fusion = {};
+#endif
         const char *fusion_string {};
         ctx->epilogue = nullptr;
         if (!ctx->device->disable_fusion) {
+#ifdef GGML_USE_FTQ
+            const ggml_tensor * cur_node = cgraph->nodes[i];
+            if (cur_node->src[0] && cur_node->src[0]->type == GGML_TYPE_FTQ &&
+                ggml_vk_ftq_match_fusion(ctx, cgraph, i, ctx->ftq_fusion)) {
+                ctx->num_additional_fused_ops = ctx->ftq_fusion.skip;
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+                if (ctx->ftq_fusion.in_place_bias) {
+                    op_srcs_fused_elementwise[ctx->num_additional_fused_ops] = true;
+                }
+                if (ctx->ftq_fusion.pre_mm_offset >= 0) {
+                    ctx->fused_ops_write_mask |= 1u << ctx->ftq_fusion.pre_mm_offset;
+                }
+                switch (ctx->ftq_fusion.kind) {
+                    case ggml_vk_ftq_fusion::ADD:
+                        fusion_string = cur_node->op == GGML_OP_MUL_MAT_ID ? "FTQ_ADD_ID" : "FTQ_ADD";
+                        break;
+                    case ggml_vk_ftq_fusion::DUAL_GLU:            fusion_string = "FTQ_DUAL_GLU"; break;
+                    case ggml_vk_ftq_fusion::PACKED_GLU:          fusion_string = "FTQ_PACKED_GLU"; break;
+                    case ggml_vk_ftq_fusion::EXT_UP_GLU:          fusion_string = "FTQ_EXT_UP_GLU"; break;
+                    case ggml_vk_ftq_fusion::SITU:                fusion_string = "FTQ_SITU"; break;
+                    case ggml_vk_ftq_fusion::MOE_WEIGHTED_REDUCE: fusion_string = "FTQ_MOE_WEIGHTED_REDUCE"; break;
+                    default:                                      fusion_string = "FTQ_FUSED"; break;
+                }
+            } else
+#endif
+            {
             vk_moe_fusion moe = VK_MOE_NONE;
             vk_moe_down_sum moe_ds;
             const int moe_n = ggml_vk_moe_pattern(cgraph, i, moe, moe_ds);
@@ -19734,6 +19771,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                     op_srcs_fused_elementwise[ctx->num_additional_fused_ops] = false;
                 }
             }
+            }
         }
         GGML_ASSERT(ctx->num_additional_fused_ops < (int)(sizeof(op_srcs_fused_elementwise) / sizeof(op_srcs_fused_elementwise[0])));
         ctx->fused_ops_write_mask |= 1 << ctx->num_additional_fused_ops;
@@ -19798,6 +19836,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 ctx->fused_moe = VK_MOE_NONE;
+#ifdef GGML_USE_FTQ
+                ctx->ftq_fusion = {};
+#endif
                 fusion_string = nullptr;
             }
         }
@@ -19854,6 +19895,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->epilogue = nullptr;
         ctx->fused_ops_write_mask = 0;
         ctx->fused_moe = VK_MOE_NONE;
+#ifdef GGML_USE_FTQ
+        ctx->ftq_fusion = {};
+#endif
     }
 
     ctx->last_total_flops = total_flops;

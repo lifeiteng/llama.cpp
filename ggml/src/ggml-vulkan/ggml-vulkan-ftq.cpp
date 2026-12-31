@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cctype>
 #include <cinttypes>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -209,6 +210,7 @@ struct TensorEntry {
     int64_t    cols = 0;
     int64_t    rows = 0;
     size_t     span = 0;
+    uint32_t   caps = 0;
     ftq_format fmt{};
 };
 
@@ -217,6 +219,7 @@ struct MoeEntry {
     int64_t    cols = 0;
     int64_t    rows = 0;
     size_t     span = 0;
+    uint32_t   caps = 0;
     ftq_format fmt{};
 };
 
@@ -668,7 +671,8 @@ static std::shared_ptr<ftq_weight> get_ftq_weight(
     int64_t expected_cols,
     int64_t expected_rows,
     bool cache,
-    ftq_format * out_fmt = nullptr) {
+    ftq_format * out_fmt = nullptr,
+    uint32_t * out_caps = nullptr) {
     GGML_ASSERT(blob_bytes >= 64u);
     GGML_ASSERT(blob_vk_buf != nullptr && blob_off <= blob_vk_buf->size && blob_bytes <= blob_vk_buf->size - blob_off);
     FtqVkDeviceState * ds = get_device_state(ctx->device.get(), true);
@@ -683,6 +687,9 @@ static std::shared_ptr<ftq_weight> get_ftq_weight(
             GGML_ASSERT(it->second.cols == expected_cols && it->second.rows == expected_rows);
             if (out_fmt) {
                 *out_fmt = it->second.fmt;
+            }
+            if (out_caps) {
+                *out_caps = it->second.caps;
             }
             std::lock_guard<std::mutex> clock(cs->mtx);
             cs->inflight.push_back(it->second.handle);
@@ -704,6 +711,9 @@ static std::shared_ptr<ftq_weight> get_ftq_weight(
             if (out_fmt) {
                 *out_fmt = it->second.fmt;
             }
+            if (out_caps) {
+                *out_caps = it->second.caps;
+            }
             std::lock_guard<std::mutex> clock(cs->mtx);
             cs->inflight.push_back(it->second.handle);
             return it->second.handle;
@@ -719,12 +729,19 @@ static std::shared_ptr<ftq_weight> get_ftq_weight(
     ftq_weight * raw = nullptr;
     ftq_vk_check(ftq_weight_bind(ds->ftq_ctx_handle, &bdesc, &raw), "ftq_weight_bind");
 
+    ftq_weight_info winfo{};
+    ftq_weight_info_init(&winfo);
+    ftq_vk_check(ftq_weight_get_info(raw, &winfo), "ftq_weight_get_info");
+
     std::shared_ptr<ftq_weight> handle(raw, ftq_weight_destroy);
     if (cache) {
-        ds->tensors[key] = TensorEntry{handle, expected_cols, expected_rows, blob_bytes, lay.fmt};
+        ds->tensors[key] = TensorEntry{handle, expected_cols, expected_rows, blob_bytes, winfo.caps, lay.fmt};
     }
     if (out_fmt) {
         *out_fmt = lay.fmt;
+    }
+    if (out_caps) {
+        *out_caps = winfo.caps;
     }
     {
         std::lock_guard<std::mutex> clock(cs->mtx);
@@ -743,7 +760,8 @@ static std::shared_ptr<ftq_moe_table> get_ftq_moe_table(
     uint32_t n_slots,
     int64_t expected_cols,
     int64_t expected_rows,
-    bool cache) {
+    bool cache,
+    uint32_t * out_caps = nullptr) {
     GGML_ASSERT(n_slots > 0 && blob_stride >= 64u);
     size_t total_span = 0;
     GGML_ASSERT(safe_mul_size(static_cast<size_t>(n_slots), blob_stride, &total_span));
@@ -758,6 +776,9 @@ static std::shared_ptr<ftq_moe_table> get_ftq_moe_table(
         auto it = ds->moe_tables.find(key);
         if (it != ds->moe_tables.end()) {
             GGML_ASSERT(it->second.cols == expected_cols && it->second.rows == expected_rows);
+            if (out_caps) {
+                *out_caps = it->second.caps;
+            }
             std::lock_guard<std::mutex> clock(cs->mtx);
             cs->inflight.push_back(it->second.handle);
             return it->second.handle;
@@ -782,6 +803,9 @@ static std::shared_ptr<ftq_moe_table> get_ftq_moe_table(
         auto it = ds->moe_tables.find(key);
         if (it != ds->moe_tables.end()) {
             GGML_ASSERT(it->second.cols == expected_cols && it->second.rows == expected_rows);
+            if (out_caps) {
+                *out_caps = it->second.caps;
+            }
             std::lock_guard<std::mutex> clock(cs->mtx);
             cs->inflight.push_back(it->second.handle);
             return it->second.handle;
@@ -807,9 +831,16 @@ static std::shared_ptr<ftq_moe_table> get_ftq_moe_table(
         ftq_moe_table_create(ds->ftq_ctx_handle, &td, &raw),
         "ftq_moe_table_create");
 
+    ftq_moe_table_info minfo{};
+    ftq_moe_table_info_init(&minfo);
+    ftq_vk_check(ftq_moe_table_get_info(raw, 0u, &minfo), "ftq_moe_table_get_info");
+
     std::shared_ptr<ftq_moe_table> handle(raw, ftq_moe_table_destroy);
     if (cache) {
-        ds->moe_tables[key] = MoeEntry{handle, expected_cols, expected_rows, total_span, first_fmt};
+        ds->moe_tables[key] = MoeEntry{handle, expected_cols, expected_rows, total_span, minfo.caps, first_fmt};
+    }
+    if (out_caps) {
+        *out_caps = minfo.caps;
     }
     {
         std::lock_guard<std::mutex> clock(cs->mtx);
@@ -878,8 +909,43 @@ static size_t estimate_dense_scratch_bytes(int64_t batch, int64_t K, int64_t N) 
     return static_cast<size_t>(std::max<int64_t>(batch, 1)) * static_cast<size_t>(pk + 2 * pn) * sizeof(float) + 65536u;
 }
 
-static uint32_t ggml_vk_ftq_prec_flags(const ggml_tensor * op) {
-    return (ggml_prec_get_src(op, 1) == GGML_PREC_F32) ? FTQ_PREC_F32 : FTQ_PREC_ALLOW_FP16;
+static bool ggml_vk_ftq_w8a8_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_VK_FTQ_W8A8");
+        if (!env || !*env) {
+            return true;
+        }
+        std::string v(env);
+        for (char & ch : v) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (v == "1" || v == "true" || v == "on" || v == "yes") {
+            return true;
+        }
+        if (v == "0" || v == "false" || v == "off" || v == "no") {
+            return false;
+        }
+        GGML_LOG_WARN("ggml_vulkan: unknown GGML_VK_FTQ_W8A8='%s', defaulting to enabled\n", env);
+        return true;
+    }();
+    return enabled;
+}
+
+static bool ggml_vk_ftq_allow_fp16(const ggml_tensor * op) {
+    const enum ggml_prec prec_acc  = ggml_prec_get_acc(op);
+    const enum ggml_prec prec_src1 = ggml_prec_get_src(op, 1);
+    return prec_acc  != GGML_PREC_F32 && prec_acc  != GGML_PREC_BF16 &&
+           prec_src1 != GGML_PREC_F32 && prec_src1 != GGML_PREC_BF16;
+}
+
+static uint32_t ggml_vk_ftq_prec_flags(const ggml_tensor * op, bool allow_w8a8) {
+    if (!ggml_vk_ftq_allow_fp16(op)) {
+        return FTQ_PREC_F32;
+    }
+    const bool use_w8a8 = allow_w8a8 &&
+        ggml_prec_get_src(op, 1) != GGML_PREC_F16 &&
+        ggml_vk_ftq_w8a8_enabled();
+    return FTQ_PREC_ALLOW_FP16 | (use_w8a8 ? FTQ_PREC_ALLOW_W8A8 : 0u);
 }
 
 } // namespace
@@ -981,7 +1047,7 @@ bool ggml_vk_ftq_supports_op(const vk_device & device, const ggml_tensor * op) {
         return false;
     }
     const enum ggml_prec prec_src1 = ggml_prec_get_src(op, 1);
-    if (prec_src1 == GGML_PREC_BF16 || prec_src1 == GGML_PREC_F32) {
+    if (prec_src1 == GGML_PREC_BF16) {
         return false;
     }
 
@@ -1071,55 +1137,1241 @@ bool ggml_vk_ftq_can_fuse(
     const struct ggml_cgraph * cgraph,
     int node_idx,
     std::initializer_list<enum ggml_op> ops) {
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(ops);
     const ggml_tensor * base = cgraph->nodes[node_idx];
     if (!base || !base->src[0] || base->src[0]->type != GGML_TYPE_FTQ) {
         return true;
     }
-    // Only fuse single MUL_MAT + ADD when bias shape/layout matches FTQ epilogue
-    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_MUL_MAT && ops.begin()[1] == GGML_OP_ADD) {
-        const ggml_tensor * mm = base;
-        const ggml_tensor * add = cgraph->nodes[node_idx + 1];
-        const ggml_tensor * bias = (add->src[0] == mm) ? add->src[1] : add->src[0];
-        if (add->src[0] != mm && add->src[1] != mm) {
-            return false;
+    // All FTQ fusions are matched by ggml_vk_ftq_match_fusion in ggml_vk_graph_compute.
+    return false;
+}
+
+static uint64_t vk_max_ssbo_aligned(const vk_device & device) {
+    const uint64_t max_ssbo = device->properties.limits.maxStorageBufferRange;
+    const uint64_t align_slack = (device->properties.limits.minStorageBufferOffsetAlignment > 1u)
+        ? (device->properties.limits.minStorageBufferOffsetAlignment - 1u)
+        : 0u;
+    return (max_ssbo > align_slack) ? (max_ssbo - align_slack) : 0u;
+}
+
+static const ggml_tensor * vk_ftq_bias_operand(const ggml_tensor * add, const ggml_tensor * mm) {
+    if (add->op == GGML_OP_ADD) {
+        if (add->src[0] == mm && add->src[1] != mm) {
+            return add->src[1];
         }
-        if (bias->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
-            return false;
+        if (add->src[1] == mm && add->src[0] != mm) {
+            return add->src[0];
         }
-        if (mm->src[0]->ne[2] != 1 || mm->src[0]->ne[3] != 1 ||
-            mm->src[1]->ne[2] != 1 || mm->src[1]->ne[3] != 1) {
-            return false;
-        }
-        if (!ggml_are_same_shape(mm, bias) || !ggml_are_same_shape(mm, add)) {
-            return false;
-        }
-        if (bias->nb[0] != sizeof(float) || add->nb[0] != sizeof(float) ||
-            (bias->nb[1] & 3u) != 0u || (add->nb[1] & 3u) != 0u) {
-            return false;
-        }
-        if (bias->nb[1] < static_cast<size_t>(bias->ne[0]) * sizeof(float) ||
-            add->nb[1] < static_cast<size_t>(add->ne[0]) * sizeof(float)) {
-            return false;
-        }
-        if (ctx && ctx->device) {
-            const uint64_t max_ssbo = ctx->device->properties.limits.maxStorageBufferRange;
-            const uint64_t align_slack = (ctx->device->properties.limits.minStorageBufferOffsetAlignment > 1u)
-                ? (ctx->device->properties.limits.minStorageBufferOffsetAlignment - 1u)
-                : 0u;
-            const uint64_t max_ssbo_aligned = (max_ssbo > align_slack) ? (max_ssbo - align_slack) : 0u;
-            size_t b_span = 0, y_span = 0;
-            if (!tight_3d_span(static_cast<size_t>(bias->ne[0]) * sizeof(float), 1, 0, bias->ne[1], bias->nb[1], 1, 0, &b_span) ||
-                b_span > max_ssbo_aligned) {
-                return false;
-            }
-            if (!tight_3d_span(static_cast<size_t>(add->ne[0]) * sizeof(float), 1, 0, add->ne[1], add->nb[1], 1, 0, &y_span) ||
-                y_span > max_ssbo_aligned) {
-                return false;
-            }
-        }
+        return nullptr;
+    }
+    if (add->op == GGML_OP_ADD_ID) {
+        return (add->src[0] == mm && add->src[2] == mm->src[2]) ? add->src[1] : nullptr;
+    }
+    return nullptr;
+}
+
+static bool vk_ftq_packed_views(const ggml_tensor * mm, const ggml_tensor * gate_v, const ggml_tensor * up_v, bool * out_swapped) {
+    if (!gate_v || !up_v || gate_v->op != GGML_OP_VIEW || up_v->op != GGML_OP_VIEW ||
+        gate_v->view_src != mm || up_v->view_src != mm ||
+        (mm->ne[0] % 2) != 0) {
+        return false;
+    }
+    const int64_t n_ff = mm->ne[0] / 2;
+    const auto half_ok = [&](const ggml_tensor * v) {
+        return v->type  == mm->type  &&
+               v->ne[0] == n_ff      && v->ne[1] == mm->ne[1] &&
+               v->ne[2] == mm->ne[2] && v->ne[3] == mm->ne[3] &&
+               v->nb[0] == mm->nb[0] && v->nb[1] == mm->nb[1] &&
+               v->nb[2] == mm->nb[2] && v->nb[3] == mm->nb[3];
+    };
+    if (!half_ok(gate_v) || !half_ok(up_v)) {
+        return false;
+    }
+    const size_t half_bytes = static_cast<size_t>(n_ff) * mm->nb[0];
+    if (gate_v->view_offs == 0 && up_v->view_offs == half_bytes) {
+        *out_swapped = false;
+        return true;
+    }
+    if (gate_v->view_offs == half_bytes && up_v->view_offs == 0) {
+        *out_swapped = true;
         return true;
     }
     return false;
+}
+
+static uint32_t vk_ftq_glu_op(const ggml_tensor * glu) {
+    switch (ggml_get_glu_op(glu)) {
+        case GGML_GLU_OP_SWIGLU:       return FTQ_GLU_SWIGLU;
+        case GGML_GLU_OP_GEGLU:        return FTQ_GLU_GEGLU;
+        case GGML_GLU_OP_GEGLU_ERF:    return FTQ_GLU_GEGLU_ERF;
+        case GGML_GLU_OP_SWIGLU_OAI: {
+            const float alpha = ggml_get_op_params_f32(glu, 2);
+            const float limit = ggml_get_op_params_f32(glu, 3);
+            if (!std::isfinite(alpha) || alpha <= 0.0f || !std::isfinite(limit) || limit <= 0.0f) {
+                return FTQ_GLU_NONE;
+            }
+            return FTQ_GLU_SWIGLU_OAI;
+        }
+        case GGML_GLU_OP_SWIGLU_CLAMP: {
+            const float limit = ggml_get_op_params_f32(glu, 3);
+            if (!std::isfinite(limit) || limit <= 0.0f) {
+                return FTQ_GLU_NONE;
+            }
+            return FTQ_GLU_SWIGLU_CLAMP;
+        }
+        default: return FTQ_GLU_NONE;
+    }
+}
+
+static bool vk_ftq_bias_layout_ok(
+    const ggml_backend_vk_context * ctx,
+    const ggml_tensor * mm,
+    const ggml_tensor * add,
+    const ggml_tensor * bias,
+    uint32_t & kind,
+    uint64_t & row_stride,
+    uint64_t & token_stride) {
+    kind         = FTQ_BIAS_NONE;
+    row_stride   = 0;
+    token_stride = 0;
+    if (!add) {
+        return true;
+    }
+    if (!bias || bias->type != GGML_TYPE_F32 || bias->nb[0] != sizeof(float) ||
+        add->type != GGML_TYPE_F32 || add->nb[0] != sizeof(float) || !ggml_are_same_shape(mm, add)) {
+        return false;
+    }
+    const int64_t N = mm->src[0]->ne[1];
+    const uint64_t max_ssbo_aligned = vk_max_ssbo_aligned(ctx->device);
+    size_t b_span = 0;
+    if (mm->op == GGML_OP_MUL_MAT) {
+        if (add->op != GGML_OP_ADD || bias->ne[0] != N || bias->ne[2] != 1 || bias->ne[3] != 1) {
+            return false;
+        }
+        if (bias->ne[1] == 1 && mm->ne[1] != 1) {
+            if (!tight_3d_span(static_cast<size_t>(N) * sizeof(float), 1, 0, 1, 0, 1, 0, &b_span) ||
+                b_span > max_ssbo_aligned) {
+                return false;
+            }
+            kind = FTQ_BIAS_BCAST;
+            return true;
+        }
+        if (bias->ne[1] == mm->ne[1] &&
+            (mm->ne[1] <= 1 || (bias->nb[1] >= static_cast<size_t>(N) * sizeof(float) && (bias->nb[1] & 3u) == 0u))) {
+            if (!tight_3d_span(static_cast<size_t>(N) * sizeof(float), 1, 0, bias->ne[1], bias->nb[1], 1, 0, &b_span) ||
+                b_span > max_ssbo_aligned) {
+                return false;
+            }
+            kind       = FTQ_BIAS_FULL;
+            row_stride = mm->ne[1] > 1 ? static_cast<uint64_t>(bias->nb[1]) : 0u;
+            return true;
+        }
+        return false;
+    }
+    const int64_t n_experts = mm->src[0]->ne[2];
+    if (add->op == GGML_OP_ADD_ID) {
+        if (bias->ne[0] != N || bias->ne[1] != n_experts || bias->ne[2] != 1 || bias->ne[3] != 1 ||
+            bias->nb[1] < static_cast<size_t>(N) * sizeof(float) || (bias->nb[1] & 3u) != 0u) {
+            return false;
+        }
+        if (!tight_3d_span(static_cast<size_t>(N) * sizeof(float), 1, 0, n_experts, bias->nb[1], 1, 0, &b_span) ||
+            b_span > max_ssbo_aligned) {
+            return false;
+        }
+        kind       = FTQ_BIAS_EXPERT;
+        row_stride = static_cast<uint64_t>(bias->nb[1]);
+        return true;
+    }
+    return false;
+}
+
+static bool vk_ftq_fused_mm_ok(const ggml_backend_vk_context * ctx, const ggml_tensor * mm) {
+    if (!mm || !ctx || !ctx->device ||
+        !ggml_vk_ftq_supports_op(ctx->device, mm) ||
+        !ggml_vk_ftq_allow_fp16(mm) ||
+        !cacheable_weight(mm->src[0])) {
+        return false;
+    }
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const int64_t n_slices = src0->ne[2] * src0->ne[3];
+    if (mm->op == GGML_OP_MUL_MAT) {
+        if (src0->ne[2] != 1 || src0->ne[3] != 1 ||
+            src1->ne[2] != 1 || src1->ne[3] != 1 ||
+            src1->ne[1] < 1 || src1->ne[1] > UINT32_MAX ||
+            mm->ne[2] != 1 || mm->ne[3] != 1) {
+            return false;
+        }
+    } else {
+        const ggml_tensor * ids = mm->src[2];
+        if (!ids || ids->ne[1] < 1 || ids->ne[0] < 1 ||
+            src0->ne[2] < 1 || src0->ne[3] != 1 ||
+            src1->ne[3] != 1 || mm->ne[3] != 1 ||
+            (src0->nb[2] & 7u) != 0u) {
+            return false;
+        }
+    }
+    for (int64_t s = 0; s < n_slices; ++s) {
+        ftq_format fmt{};
+        if (!try_peek_cached_ftq_format(ctx->device, src0, s, 0, &fmt)) {
+            return false;
+        }
+        if ((fmt.flags & FTQ_FLAG_ROW_TILE) != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool vk_ftq_fused_dst_ok(const ggml_backend_vk_context * ctx, const ggml_tensor * mm, const ggml_tensor * dst, int64_t out_rows) {
+    if (!dst || dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const uint64_t max_ssbo_aligned = vk_max_ssbo_aligned(ctx->device);
+    size_t y_span = 0;
+    if (mm->op == GGML_OP_MUL_MAT) {
+        if (dst->ne[0] != out_rows || dst->ne[1] != mm->ne[1] || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+            dst->nb[1] < static_cast<size_t>(out_rows) * sizeof(float) || (dst->nb[1] & 3u) != 0u) {
+            return false;
+        }
+        return tight_3d_span(static_cast<size_t>(out_rows) * sizeof(float), 1, 0, dst->ne[1], dst->nb[1], 1, 0, &y_span) &&
+               y_span <= max_ssbo_aligned;
+    }
+    const int64_t top_k    = mm->ne[1];
+    const int64_t n_tokens = mm->ne[2];
+    if (dst->ne[0] != out_rows || dst->ne[1] != top_k || dst->ne[2] != n_tokens || dst->ne[3] != 1 ||
+        dst->nb[1] < static_cast<size_t>(out_rows) * sizeof(float) || (dst->nb[1] & 3u) != 0u ||
+        dst->nb[2] < static_cast<size_t>(top_k) * dst->nb[1] || (dst->nb[2] & 3u) != 0u) {
+        return false;
+    }
+    return tight_3d_span(static_cast<size_t>(out_rows) * sizeof(float), 1, 0, top_k, dst->nb[1], n_tokens, dst->nb[2], &y_span) &&
+           y_span <= max_ssbo_aligned;
+}
+
+static bool vk_ftq_buffers_aligned(const ggml_backend_vk_context * ctx, const ggml_tensor * t, size_t align) {
+    if (!t) {
+        return true;
+    }
+    vk_buffer buf = nullptr;
+    size_t off = 0;
+    if (!resolve_tensor_buf(ctx, t, buf, off)) {
+        return false;
+    }
+    return (off % align) == 0u;
+}
+
+static bool vk_ftq_tensors_overlap(const ggml_backend_vk_context * ctx, const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b) {
+        return false;
+    }
+    vk_buffer ba = nullptr, bb = nullptr;
+    size_t oa = 0, ob = 0;
+    if (!resolve_tensor_buf(ctx, a, ba, oa) || !resolve_tensor_buf(ctx, b, bb, ob)) {
+        return false;
+    }
+    if (ba->buffer != bb->buffer) {
+        return false;
+    }
+    return ranges_overlap(oa, ggml_nbytes(a), ob, ggml_nbytes(b));
+}
+
+static bool vk_ftq_build_epilogue(
+    const ggml_backend_vk_context * ctx,
+    const ggml_vk_ftq_fusion & f,
+    ftq_epilogue & ep,
+    bool bind_buffers,
+    const ftq_weight * w_gate,
+    const ftq_moe_table * m_gate) {
+    ftq_epilogue_init(&ep);
+    const bool is_glu = (f.kind == ggml_vk_ftq_fusion::DUAL_GLU ||
+                         f.kind == ggml_vk_ftq_fusion::PACKED_GLU ||
+                         f.kind == ggml_vk_ftq_fusion::EXT_UP_GLU ||
+                         f.kind == ggml_vk_ftq_fusion::SITU);
+    if (f.kind == ggml_vk_ftq_fusion::SITU) {
+        ep.glu_op    = FTQ_GLU_SITU;
+        ep.flags     = FTQ_EPI_PACKED_GATE_UP |
+                       (f.packed_swapped ? FTQ_EPI_PACKED_SWAPPED : 0u) |
+                       FTQ_EPI_CUSTOM_ALPHA | FTQ_EPI_CUSTOM_LIMIT;
+        ep.glu_alpha = f.situ_beta;
+        ep.glu_limit = f.situ_lb;
+        return true;
+    }
+    if (is_glu) {
+        ep.glu_op = vk_ftq_glu_op(f.dst);
+        if (ep.glu_op == FTQ_GLU_NONE) {
+            return false;
+        }
+        const bool op_swapped = ggml_get_op_params_i32(f.dst, 1) != 0;
+        if (f.kind == ggml_vk_ftq_fusion::EXT_UP_GLU) {
+            const ggml_tensor * ext = f.up_bias;
+            const int64_t N = f.up->src[0]->ne[1];
+            const int64_t M = f.up->ne[1];
+            if (f.up->op != GGML_OP_MUL_MAT || !ext || op_swapped ||
+                ext->type != GGML_TYPE_F32 || ext->nb[0] != sizeof(float) ||
+                ext->ne[0] != N || ext->ne[1] != M || ext->ne[2] != 1 || ext->ne[3] != 1 ||
+                (M > 1 && (ext->nb[1] < static_cast<size_t>(N) * sizeof(float) || (ext->nb[1] & 3u) != 0u))) {
+                return false;
+            }
+            size_t e_span = 0;
+            if (!tight_3d_span(static_cast<size_t>(N) * sizeof(float), 1, 0, M, ext->nb[1], 1, 0, &e_span) ||
+                e_span > vk_max_ssbo_aligned(ctx->device)) {
+                return false;
+            }
+            ep.flags                        = FTQ_EPI_EXT_UP;
+            ep.bias_kind                    = FTQ_BIAS_NONE;
+            ep.gate_bias_kind               = FTQ_BIAS_NONE;
+            ep.bias                         = ftq_buf_null();
+            ep.gate_bias                    = ftq_buf_null();
+            ep.external_up_row_stride_bytes = M > 1 ? static_cast<uint64_t>(ext->nb[1]) : 0u;
+            if (bind_buffers) {
+                vk_buffer be = nullptr;
+                size_t oe = 0;
+                GGML_ASSERT(resolve_tensor_buf(ctx, ext, be, oe));
+                ep.external_up = make_checked_vk_slice(be, oe, e_span);
+            }
+            if (ep.glu_op == FTQ_GLU_SWIGLU_OAI) {
+                ep.flags    |= FTQ_EPI_CUSTOM_ALPHA | FTQ_EPI_CUSTOM_LIMIT;
+                ep.glu_alpha = ggml_get_op_params_f32(f.dst, 2);
+                ep.glu_limit = ggml_get_op_params_f32(f.dst, 3);
+            } else if (ep.glu_op == FTQ_GLU_SWIGLU_CLAMP) {
+                ep.flags    |= FTQ_EPI_CUSTOM_LIMIT;
+                ep.glu_limit = ggml_get_op_params_f32(f.dst, 3);
+            }
+            return true;
+        }
+        if (f.kind == ggml_vk_ftq_fusion::PACKED_GLU) {
+            const bool swapped = op_swapped != f.packed_swapped;
+            ep.flags = FTQ_EPI_PACKED_GATE_UP | (swapped ? FTQ_EPI_PACKED_SWAPPED : 0u);
+        } else {
+            if (op_swapped) {
+                return false;
+            }
+            if (bind_buffers) {
+                if (f.up->op == GGML_OP_MUL_MAT) {
+                    ep.w_gate = w_gate;
+                } else {
+                    ep.gate_proj = ftq_proj(m_gate, 0u);
+                }
+            }
+        }
+        if (ep.glu_op == FTQ_GLU_SWIGLU_OAI) {
+            ep.flags    |= FTQ_EPI_CUSTOM_ALPHA | FTQ_EPI_CUSTOM_LIMIT;
+            ep.glu_alpha = ggml_get_op_params_f32(f.dst, 2);
+            ep.glu_limit = ggml_get_op_params_f32(f.dst, 3);
+        } else if (ep.glu_op == FTQ_GLU_SWIGLU_CLAMP) {
+            ep.flags    |= FTQ_EPI_CUSTOM_LIMIT;
+            ep.glu_limit = ggml_get_op_params_f32(f.dst, 3);
+        }
+    }
+
+    if (!vk_ftq_bias_layout_ok(ctx, f.up, f.up_add, f.up_bias, ep.bias_kind, ep.bias_row_stride_bytes, ep.bias_token_stride_bytes)) {
+        return false;
+    }
+    if (bind_buffers && ep.bias_kind != FTQ_BIAS_NONE) {
+        vk_buffer bb = nullptr;
+        size_t ob = 0;
+        GGML_ASSERT(resolve_tensor_buf(ctx, f.up_bias, bb, ob));
+        size_t b_span = 0;
+        const int64_t N = f.up->src[0]->ne[1];
+        if (ep.bias_kind == FTQ_BIAS_BCAST) {
+            GGML_ASSERT(tight_3d_span(static_cast<size_t>(N) * sizeof(float), 1, 0, 1, 0, 1, 0, &b_span));
+        } else if (ep.bias_kind == FTQ_BIAS_FULL) {
+            GGML_ASSERT(tight_3d_span(static_cast<size_t>(N) * sizeof(float), 1, 0, f.up_bias->ne[1], f.up_bias->nb[1], 1, 0, &b_span));
+        } else {
+            GGML_ASSERT(tight_3d_span(static_cast<size_t>(N) * sizeof(float), 1, 0, f.up_bias->ne[1], f.up_bias->nb[1], 1, 0, &b_span));
+        }
+        ep.bias = make_checked_vk_slice(bb, ob, b_span);
+    }
+
+    if (f.gate != nullptr) {
+        if (!vk_ftq_bias_layout_ok(ctx, f.gate, f.gate_add, f.gate_bias, ep.gate_bias_kind, ep.gate_bias_row_stride_bytes, ep.gate_bias_token_stride_bytes)) {
+            return false;
+        }
+        if (bind_buffers && ep.gate_bias_kind != FTQ_BIAS_NONE) {
+            vk_buffer bg = nullptr;
+            size_t og = 0;
+            GGML_ASSERT(resolve_tensor_buf(ctx, f.gate_bias, bg, og));
+            size_t bg_span = 0;
+            const int64_t N = f.gate->src[0]->ne[1];
+            if (ep.gate_bias_kind == FTQ_BIAS_BCAST) {
+                GGML_ASSERT(tight_3d_span(static_cast<size_t>(N) * sizeof(float), 1, 0, 1, 0, 1, 0, &bg_span));
+            } else {
+                GGML_ASSERT(tight_3d_span(static_cast<size_t>(N) * sizeof(float), 1, 0, f.gate_bias->ne[1], f.gate_bias->nb[1], 1, 0, &bg_span));
+            }
+            ep.gate_bias = make_checked_vk_slice(bg, og, bg_span);
+        }
+    }
+    return true;
+}
+
+static bool vk_ftq_match_situ(const struct ggml_cgraph * cgraph, int i, ggml_vk_ftq_fusion & out) {
+    const ggml_tensor * first = cgraph->nodes[i];
+    if ((first->op != GGML_OP_MUL_MAT && first->op != GGML_OP_MUL_MAT_ID) || (first->src[0]->ne[1] % 2) != 0) {
+        return false;
+    }
+    const auto inv_scale_ok = [](float s_inv, float s) {
+        if (!std::isfinite(s) || s <= 0.0f || !std::isfinite(s_inv) || s_inv <= 0.0f) {
+            return false;
+        }
+        const float inv = 1.0f / s;
+        return std::isfinite(inv) && std::fabs(s_inv - inv) <= 1e-5f * inv;
+    };
+    const auto is_mul_of = [](const ggml_tensor * mul, const ggml_tensor * a, const ggml_tensor * b) {
+        return mul->op == GGML_OP_MUL &&
+               ((mul->src[0] == a && mul->src[1] == b) || (mul->src[0] == b && mul->src[1] == a));
+    };
+
+    const int max_raw = 13;
+    const ggml_tensor * logical[10];
+    int n_logical = 0;
+    int raw_count = 1;
+    int n_views   = 0;
+    while (i + raw_count < cgraph->n_nodes && raw_count < max_raw && n_logical < 10) {
+        const ggml_tensor * n = cgraph->nodes[i + raw_count];
+        if (n->op == GGML_OP_VIEW && n->view_src == first && n_views < 2) {
+            ++n_views;
+            ++raw_count;
+            continue;
+        }
+        logical[n_logical++] = n;
+        ++raw_count;
+        if ((n_logical == 6 || n_logical == 9) && n->op == GGML_OP_MUL) {
+            break;
+        }
+    }
+    if (n_logical != 6 && n_logical != 9) {
+        return false;
+    }
+    if (logical[0]->op != GGML_OP_SCALE ||
+        logical[1]->op != GGML_OP_UNARY || ggml_get_unary_op(logical[1]) != GGML_UNARY_OP_TANH ||
+        logical[2]->op != GGML_OP_SCALE ||
+        logical[3]->op != GGML_OP_UNARY || ggml_get_unary_op(logical[3]) != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+    const ggml_tensor * gate_v = logical[0]->src[0];
+    if (logical[1]->src[0] != logical[0] || logical[2]->src[0] != logical[1] ||
+        logical[3]->src[0] != gate_v     || !is_mul_of(logical[4], logical[2], logical[3])) {
+        return false;
+    }
+    const float s0 = ggml_get_op_params_f32(logical[0], 0);
+    const float b0 = ggml_get_op_params_f32(logical[0], 1);
+    const float s1 = ggml_get_op_params_f32(logical[2], 0);
+    const float b1 = ggml_get_op_params_f32(logical[2], 1);
+    if (b0 != 0.0f || b1 != 0.0f || !inv_scale_ok(s0, s1)) {
+        return false;
+    }
+    const ggml_tensor * up_v = nullptr;
+    float lb = 0.0f;
+    if (n_logical == 9) {
+        if (logical[5]->op != GGML_OP_SCALE ||
+            logical[6]->op != GGML_OP_UNARY || ggml_get_unary_op(logical[6]) != GGML_UNARY_OP_TANH ||
+            logical[7]->op != GGML_OP_SCALE) {
+            return false;
+        }
+        up_v = logical[5]->src[0];
+        if (logical[6]->src[0] != logical[5] || logical[7]->src[0] != logical[6] ||
+            !is_mul_of(logical[8], logical[4], logical[7])) {
+            return false;
+        }
+        const float s2 = ggml_get_op_params_f32(logical[5], 0);
+        const float b2 = ggml_get_op_params_f32(logical[5], 1);
+        const float s3 = ggml_get_op_params_f32(logical[7], 0);
+        const float b3 = ggml_get_op_params_f32(logical[7], 1);
+        if (b2 != 0.0f || b3 != 0.0f || !inv_scale_ok(s2, s3)) {
+            return false;
+        }
+        lb = s3;
+    } else {
+        if (logical[5]->op != GGML_OP_MUL) {
+            return false;
+        }
+        up_v = (logical[5]->src[0] == logical[4]) ? logical[5]->src[1]
+             : (logical[5]->src[1] == logical[4]) ? logical[5]->src[0]
+             : nullptr;
+    }
+    bool swapped = false;
+    if (!vk_ftq_packed_views(first, gate_v, up_v, &swapped)) {
+        return false;
+    }
+    for (int k = 0; k < n_logical; ++k) {
+        if (logical[k]->type != GGML_TYPE_F32 || !ggml_are_same_shape(gate_v, logical[k])) {
+            return false;
+        }
+    }
+    ggml_op raw_ops[13];
+    for (int k = 0; k < raw_count; ++k) {
+        raw_ops[k] = cgraph->nodes[i + k]->op;
+    }
+    const int out_idx = i + raw_count - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, raw_count, raw_ops, &out_idx, 1)) {
+        return false;
+    }
+    out = {};
+    out.kind           = ggml_vk_ftq_fusion::SITU;
+    out.skip           = raw_count - 1;
+    out.up             = first;
+    out.dst            = cgraph->nodes[out_idx];
+    out.packed_swapped = swapped;
+    out.situ_beta      = s1;
+    out.situ_lb        = lb;
+    return true;
+}
+
+static bool vk_ftq_match_moe_weighted_reduce(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i, ggml_vk_ftq_fusion & out) {
+    const ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT_ID || mm->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const auto node = [&](int k) -> ggml_tensor * { return (k < cgraph->n_nodes) ? cgraph->nodes[k] : nullptr; };
+    ggml_op ops[31];
+    int n_ops = 0;
+    ops[n_ops++] = GGML_OP_MUL_MAT_ID;
+    int k = i + 1;
+    const ggml_tensor * mul = node(k++);
+    if (!mul || mul->op != GGML_OP_MUL || mul->src[0] != mm || mul->src[1] == mm || mul->type != GGML_TYPE_F32) {
+        return false;
+    }
+    ops[n_ops++] = GGML_OP_MUL;
+    const ggml_tensor * views[31];
+    int n_views = 0;
+    const ggml_tensor * last = nullptr;
+    int n_adds = 0;
+    while (k < cgraph->n_nodes && n_ops < 31) {
+        const ggml_tensor * t = node(k);
+        if (t->op == GGML_OP_VIEW && t->src[0] == mul) {
+            views[n_views++] = t;
+            ops[n_ops++] = GGML_OP_VIEW;
+            ++k;
+            if (!last) {
+                last = t;
+            }
+            continue;
+        }
+        if (t->op == GGML_OP_ADD && t->type == GGML_TYPE_F32 && last != nullptr) {
+            // Find which view is paired with `last`.
+            const ggml_tensor * v_other = (t->src[0] == last) ? t->src[1] : (t->src[1] == last) ? t->src[0] : nullptr;
+            bool is_mul_view = false;
+            for (int vi = 0; vi < n_views; ++vi) {
+                if (views[vi] == v_other) {
+                    is_mul_view = true;
+                    break;
+                }
+            }
+            if (is_mul_view) {
+                last = t;
+                ops[n_ops++] = GGML_OP_ADD;
+                ++n_adds;
+                ++k;
+                continue;
+            }
+        }
+        break;
+    }
+    const int n_used = n_views;
+    if (n_used < 2 || n_used != mm->ne[1] || n_adds != n_used - 1) {
+        return false;
+    }
+    const int64_t N        = mm->src[0]->ne[1];
+    const int64_t top_k    = mm->ne[1];
+    const int64_t n_tokens = mm->ne[2];
+    const ggml_tensor * probs = mul->src[1];
+    if (!probs || probs->type != GGML_TYPE_F32 || probs->nb[0] != sizeof(float) ||
+        probs->ne[0] != 1 || probs->ne[1] != top_k || probs->ne[2] != n_tokens || probs->ne[3] != 1 ||
+        probs->nb[1] < sizeof(float) || (probs->nb[1] & 3u) != 0u ||
+        (n_tokens > 1 && (probs->nb[2] < static_cast<size_t>(top_k) * probs->nb[1] || (probs->nb[2] & 3u) != 0u))) {
+        return false;
+    }
+    for (int e = 0; e < n_used; ++e) {
+        const ggml_tensor * v = views[e];
+        if (v->ne[0] != N || v->ne[1] != n_tokens || v->nb[1] != mul->nb[2] ||
+            v->view_offs != static_cast<size_t>(e) * mul->nb[1]) {
+            return false;
+        }
+    }
+    const ggml_tensor * res = nullptr;
+    ggml_tensor * dst = const_cast<ggml_tensor *>(last);
+    const ggml_tensor * maybe_res_add = node(k);
+    if (maybe_res_add && n_ops < 31 && maybe_res_add->op == GGML_OP_ADD && maybe_res_add->type == GGML_TYPE_F32 &&
+        (maybe_res_add->src[0] == last) != (maybe_res_add->src[1] == last)) {
+        const ggml_tensor * cand_res = (maybe_res_add->src[0] == last) ? maybe_res_add->src[1] : maybe_res_add->src[0];
+        if (cand_res && cand_res->type == GGML_TYPE_F32 && ggml_are_same_shape(cand_res, last) &&
+            cand_res->nb[0] == sizeof(float) &&
+            (n_tokens <= 1 || (cand_res->nb[1] >= static_cast<size_t>(N) * sizeof(float) && (cand_res->nb[1] & 3u) == 0u))) {
+            ops[n_ops] = GGML_OP_ADD;
+            const int res_out_idx = i + n_ops;
+            if (ggml_can_fuse_subgraph(cgraph, i, n_ops + 1, ops, &res_out_idx, 1)) {
+                ++n_ops;
+                res = cand_res;
+                dst = const_cast<ggml_tensor *>(maybe_res_add);
+            }
+        }
+    }
+    const int out_idx = i + n_ops - 1;
+    if (!res && !ggml_can_fuse_subgraph(cgraph, i, n_ops, ops, &out_idx, 1)) {
+        return false;
+    }
+    if (dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float) ||
+        dst->ne[0] != N || dst->ne[1] != n_tokens || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+        (n_tokens > 1 && (dst->nb[1] < static_cast<size_t>(N) * sizeof(float) || (dst->nb[1] & 3u) != 0u))) {
+        return false;
+    }
+    const uint64_t max_ssbo_aligned = vk_max_ssbo_aligned(ctx->device);
+    size_t p_span = 0, y_span = 0, r_span = 0;
+    if (!tight_3d_span(sizeof(float), 1, 0, top_k, probs->nb[1], n_tokens, probs->nb[2], &p_span) ||
+        p_span > max_ssbo_aligned ||
+        !tight_3d_span(static_cast<size_t>(N) * sizeof(float), 1, 0, n_tokens, dst->nb[1], 1, 0, &y_span) ||
+        y_span > max_ssbo_aligned) {
+        return false;
+    }
+    if (res && (!tight_3d_span(static_cast<size_t>(N) * sizeof(float), 1, 0, n_tokens, res->nb[1], 1, 0, &r_span) ||
+                r_span > max_ssbo_aligned)) {
+        return false;
+    }
+    if (!vk_ftq_buffers_aligned(ctx, mm->src[0], 8) ||
+        !vk_ftq_buffers_aligned(ctx, mm->src[1], 4) ||
+        !vk_ftq_buffers_aligned(ctx, mm->src[2], 4) ||
+        !vk_ftq_buffers_aligned(ctx, probs, 4) ||
+        !vk_ftq_buffers_aligned(ctx, res, 4) ||
+        !vk_ftq_buffers_aligned(ctx, dst, 4)) {
+        return false;
+    }
+    bool in_place = false;
+    if (res && vk_ftq_tensors_overlap(ctx, dst, res)) {
+        vk_buffer bd = nullptr, br = nullptr;
+        size_t od = 0, or_ = 0;
+        if (resolve_tensor_buf(ctx, dst, bd, od) && resolve_tensor_buf(ctx, res, br, or_) &&
+            bd->buffer == br->buffer && od == or_ &&
+            ggml_are_same_shape(dst, res) && (n_tokens <= 1 || dst->nb[1] == res->nb[1])) {
+            in_place = true;
+        } else {
+            return false;
+        }
+    }
+    out = {};
+    out.kind          = ggml_vk_ftq_fusion::MOE_WEIGHTED_REDUCE;
+    out.skip          = n_ops - 1;
+    out.up            = mm;
+    out.probs         = probs;
+    out.residual      = res;
+    out.dst           = dst;
+    out.in_place_bias = in_place;
+    return true;
+}
+
+static bool vk_ftq_finalize_fusion(
+    const ggml_backend_vk_context * ctx,
+    const struct ggml_cgraph * cgraph,
+    int node_idx,
+    ggml_vk_ftq_fusion & f) {
+    if (f.skip <= 0 || f.skip >= 31 || node_idx + f.skip >= cgraph->n_nodes) {
+        return false;
+    }
+    // Reject groups where a bias operand (or its view source) is an interior node omitted from execution.
+    auto aliases_node = [](const ggml_tensor * bias, const ggml_tensor * node) {
+        for (const ggml_tensor * t = bias; t != nullptr; t = t->view_src) {
+            if (t == node) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (int k = 0; k <= f.skip; ++k) {
+        const ggml_tensor * n = cgraph->nodes[node_idx + k];
+        if ((f.up_bias && n != f.pre_mm && aliases_node(f.up_bias, n)) ||
+            (f.gate_bias && aliases_node(f.gate_bias, n))) {
+            return false;
+        }
+    }
+    if (!vk_ftq_fused_mm_ok(ctx, f.up)) {
+        return false;
+    }
+    if (f.gate && !vk_ftq_fused_mm_ok(ctx, f.gate)) {
+        return false;
+    }
+    if (f.pre_mm && (f.pre_mm->op != GGML_OP_MUL_MAT || !vk_ftq_fused_mm_ok(ctx, f.pre_mm))) {
+        return false;
+    }
+    const bool packed = (f.kind == ggml_vk_ftq_fusion::PACKED_GLU || f.kind == ggml_vk_ftq_fusion::SITU);
+    int64_t out_rows = f.up->src[0]->ne[1];
+    if (packed) {
+        if (out_rows < 2 || (out_rows & 1) != 0 || !ggml_is_contiguous_1(f.up)) {
+            return false;
+        }
+        out_rows /= 2;
+    }
+    if (f.gate) {
+        if (f.up->op != f.gate->op ||
+            f.up->src[0]->ne[0] != f.gate->src[0]->ne[0] ||
+            f.up->src[0]->ne[1] != f.gate->src[0]->ne[1] ||
+            f.up->src[0]->ne[2] != f.gate->src[0]->ne[2] ||
+            f.up->src[1] != f.gate->src[1] || f.up->src[2] != f.gate->src[2]) {
+            return false;
+        }
+    }
+    if (!vk_ftq_fused_dst_ok(ctx, f.up, f.dst, out_rows)) {
+        return false;
+    }
+    ftq_epilogue ep{};
+    if (!vk_ftq_build_epilogue(ctx, f, ep, false, nullptr, nullptr)) {
+        return false;
+    }
+    const size_t w_align = (f.up->op == GGML_OP_MUL_MAT_ID) ? 8u : 4u;
+    if (!vk_ftq_buffers_aligned(ctx, f.up->src[0], w_align) ||
+        !vk_ftq_buffers_aligned(ctx, f.gate ? f.gate->src[0] : nullptr, w_align) ||
+        !vk_ftq_buffers_aligned(ctx, f.up->src[1], 4) ||
+        !vk_ftq_buffers_aligned(ctx, f.up->src[2], 4) ||
+        !vk_ftq_buffers_aligned(ctx, f.up_bias, 4) ||
+        !vk_ftq_buffers_aligned(ctx, f.gate_bias, 4) ||
+        !vk_ftq_buffers_aligned(ctx, f.dst, 4) ||
+        (f.pre_mm && (!vk_ftq_buffers_aligned(ctx, f.pre_mm->src[0], 4) ||
+                      !vk_ftq_buffers_aligned(ctx, f.pre_mm->src[1], 4) ||
+                      !vk_ftq_buffers_aligned(ctx, f.pre_mm, 4)))) {
+        return false;
+    }
+    if (vk_ftq_tensors_overlap(ctx, f.dst, f.up->src[0]) ||
+        vk_ftq_tensors_overlap(ctx, f.dst, f.gate ? f.gate->src[0] : nullptr) ||
+        vk_ftq_tensors_overlap(ctx, f.dst, f.up->src[1]) ||
+        vk_ftq_tensors_overlap(ctx, f.dst, f.up->src[2]) ||
+        vk_ftq_tensors_overlap(ctx, f.dst, f.gate_bias) ||
+        (f.pre_mm && (vk_ftq_tensors_overlap(ctx, f.dst, f.pre_mm->src[0]) ||
+                      vk_ftq_tensors_overlap(ctx, f.dst, f.pre_mm->src[1]) ||
+                      vk_ftq_tensors_overlap(ctx, f.pre_mm, f.pre_mm->src[0]) ||
+                      vk_ftq_tensors_overlap(ctx, f.pre_mm, f.pre_mm->src[1]) ||
+                      vk_ftq_tensors_overlap(ctx, f.pre_mm, f.up->src[0]) ||
+                      vk_ftq_tensors_overlap(ctx, f.pre_mm, f.up->src[1]) ||
+                      vk_ftq_tensors_overlap(ctx, f.pre_mm, f.dst)))) {
+        return false;
+    }
+    f.in_place_bias = false;
+    if (f.up_bias && vk_ftq_tensors_overlap(ctx, f.dst, f.up_bias)) {
+        vk_buffer bd = nullptr, bb = nullptr;
+        size_t od = 0, ob = 0;
+        const bool exact_inplace =
+            ((ep.glu_op == FTQ_GLU_NONE && ep.bias_kind == FTQ_BIAS_FULL) || f.kind == ggml_vk_ftq_fusion::EXT_UP_GLU) &&
+            resolve_tensor_buf(ctx, f.dst, bd, od) && resolve_tensor_buf(ctx, f.up_bias, bb, ob) &&
+            bd->buffer == bb->buffer && od == ob &&
+            ggml_are_same_shape(f.up_bias, f.dst) && ggml_are_same_stride(f.up_bias, f.dst);
+        if (!exact_inplace) {
+            return false;
+        }
+        f.in_place_bias = true;
+    }
+    return true;
+}
+
+bool ggml_vk_ftq_match_fusion(
+    const ggml_backend_vk_context * ctx,
+    const struct ggml_cgraph * cgraph,
+    int node_idx,
+    ggml_vk_ftq_fusion & out) {
+    out = {};
+    if (!ctx || !ctx->device || !cgraph || node_idx < 0 || node_idx >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * first = cgraph->nodes[node_idx];
+    if (!first || !first->src[0] || first->src[0]->type != GGML_TYPE_FTQ) {
+        return false;
+    }
+    if (first->op != GGML_OP_MUL_MAT && first->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    if (!vk_ftq_fused_mm_ok(ctx, first)) {
+        return false;
+    }
+    const ggml_op op = first->op;
+    const ggml_op bias_op = (op == GGML_OP_MUL_MAT) ? GGML_OP_ADD : GGML_OP_ADD_ID;
+
+    // 1. MOE_WEIGHTED_REDUCE
+    if (op == GGML_OP_MUL_MAT_ID && vk_ftq_match_moe_weighted_reduce(ctx, cgraph, node_idx, out)) {
+        return true;
+    }
+    // 2. SITU (packed half-row views)
+    if (vk_ftq_match_situ(cgraph, node_idx, out)) {
+        if (vk_ftq_finalize_fusion(ctx, cgraph, node_idx, out)) {
+            return true;
+        }
+        out = {};
+    }
+    // 3. PACKED_GLU: { op, VIEW, CONT, VIEW, CONT, GLU } (skip = 5)
+    if (ggml_can_fuse_subgraph(cgraph, node_idx, { op, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_GLU }, { node_idx + 5 })) {
+        const ggml_tensor * c1  = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * c2  = cgraph->nodes[node_idx + 4];
+        ggml_tensor * glu       = cgraph->nodes[node_idx + 5];
+        const ggml_tensor * g_c = glu->src[0];
+        const ggml_tensor * u_c = glu->src[1];
+        const bool wired = (g_c == c1 && u_c == c2) || (g_c == c2 && u_c == c1);
+        bool swapped = false;
+        if (wired && g_c->type == GGML_TYPE_F32 && u_c->type == GGML_TYPE_F32 &&
+            g_c->src[0] && u_c->src[0] &&
+            ggml_are_same_shape(g_c, g_c->src[0]) && ggml_are_same_shape(u_c, u_c->src[0]) &&
+            vk_ftq_packed_views(first, g_c->src[0], u_c->src[0], &swapped)) {
+            out = {};
+            out.kind = ggml_vk_ftq_fusion::PACKED_GLU;
+            out.skip = 5;
+            out.up   = first;
+            out.dst  = glu;
+            out.packed_swapped = swapped;
+            if (vk_ftq_finalize_fusion(ctx, cgraph, node_idx, out)) {
+                return true;
+            }
+            out = {};
+        }
+    }
+    // 4. DUAL_GLU with bias: { op, bias_op, op, bias_op, GLU } (skip = 4)
+    if (ggml_can_fuse_subgraph(cgraph, node_idx, { op, bias_op, op, bias_op, GGML_OP_GLU }, { node_idx + 4 })) {
+        ggml_tensor * glu = cgraph->nodes[node_idx + 4];
+        const ggml_tensor * g_add = glu->src[0];
+        const ggml_tensor * u_add = glu->src[1];
+        const ggml_tensor * g_mm = nullptr;
+        const ggml_tensor * u_mm = nullptr;
+        if (g_add == cgraph->nodes[node_idx + 1] && u_add == cgraph->nodes[node_idx + 3]) {
+            g_mm = cgraph->nodes[node_idx];
+            u_mm = cgraph->nodes[node_idx + 2];
+        } else if (g_add == cgraph->nodes[node_idx + 3] && u_add == cgraph->nodes[node_idx + 1]) {
+            g_mm = cgraph->nodes[node_idx + 2];
+            u_mm = cgraph->nodes[node_idx];
+        }
+        if (g_mm && u_mm) {
+            const ggml_tensor * u_b = vk_ftq_bias_operand(u_add, u_mm);
+            const ggml_tensor * g_b = vk_ftq_bias_operand(g_add, g_mm);
+            if (u_b && g_b) {
+                out = {};
+                out.kind      = ggml_vk_ftq_fusion::DUAL_GLU;
+                out.skip      = 4;
+                out.up        = u_mm;
+                out.gate      = g_mm;
+                out.up_add    = u_add;
+                out.gate_add  = g_add;
+                out.up_bias   = u_b;
+                out.gate_bias = g_b;
+                out.dst       = glu;
+                if (vk_ftq_finalize_fusion(ctx, cgraph, node_idx, out)) {
+                    return true;
+                }
+                out = {};
+            }
+        }
+    }
+    // 5. EXT_UP_GLU with pre_mm: { MUL_MAT, MUL_MAT, VIEW, CONT, GLU } (skip = 4, pre_mm at +1)
+    if (op == GGML_OP_MUL_MAT) {
+        const ggml_op pat_ext_pre[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_GLU };
+        const int idxs[] = { node_idx, node_idx + 1, node_idx + 2, node_idx + 3, node_idx + 4 };
+        const int outs[] = { node_idx + 1, node_idx + 4 };
+        if (node_idx + 4 < cgraph->n_nodes &&
+            ggml_can_fuse_subgraph_ext(cgraph, idxs, 5, pat_ext_pre, outs, 2)) {
+            ggml_tensor * pre = cgraph->nodes[node_idx + 1];
+            const ggml_tensor * vw  = cgraph->nodes[node_idx + 2];
+            const ggml_tensor * c   = cgraph->nodes[node_idx + 3];
+            ggml_tensor * glu       = cgraph->nodes[node_idx + 4];
+            if (pre->src[0] != first && pre->src[1] != first &&
+                glu->src[0] == first && glu->src[1] == c &&
+                c->src[0] == vw && vw->view_src == pre &&
+                c->type == GGML_TYPE_F32 && ggml_are_same_shape(c, vw)) {
+                out = {};
+                out.kind          = ggml_vk_ftq_fusion::EXT_UP_GLU;
+                out.skip          = 4;
+                out.pre_mm_offset = 1;
+                out.up            = first;
+                out.pre_mm        = pre;
+                out.up_bias       = vw;
+                out.dst           = glu;
+                if (vk_ftq_finalize_fusion(ctx, cgraph, node_idx, out)) {
+                    return true;
+                }
+                out = {};
+            }
+        }
+    }
+    // 6. PACKED_GLU: { op, VIEW, VIEW, GLU } (skip = 3)
+    if (ggml_can_fuse_subgraph(cgraph, node_idx, { op, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_GLU }, { node_idx + 3 })) {
+        ggml_tensor * glu = cgraph->nodes[node_idx + 3];
+        bool swapped = false;
+        if (vk_ftq_packed_views(first, glu->src[0], glu->src[1], &swapped)) {
+            out = {};
+            out.kind           = ggml_vk_ftq_fusion::PACKED_GLU;
+            out.skip           = 3;
+            out.up             = first;
+            out.dst            = glu;
+            out.packed_swapped = swapped;
+            if (vk_ftq_finalize_fusion(ctx, cgraph, node_idx, out)) {
+                return true;
+            }
+            out = {};
+        }
+    }
+    // 7. EXT_UP_GLU with VIEW+CONT: { MUL_MAT, VIEW, CONT, GLU } (skip = 3)
+    if (op == GGML_OP_MUL_MAT &&
+        ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_GLU }, { node_idx + 3 })) {
+        const ggml_tensor * vw = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * c  = cgraph->nodes[node_idx + 2];
+        ggml_tensor * glu      = cgraph->nodes[node_idx + 3];
+        if (glu->src[0] == first && glu->src[1] == c &&
+            c->src[0] == vw && c->type == GGML_TYPE_F32 && ggml_are_same_shape(c, vw)) {
+            out = {};
+            out.kind    = ggml_vk_ftq_fusion::EXT_UP_GLU;
+            out.skip    = 3;
+            out.up      = first;
+            out.up_bias = vw;
+            out.dst     = glu;
+            if (vk_ftq_finalize_fusion(ctx, cgraph, node_idx, out)) {
+                return true;
+            }
+            out = {};
+        }
+    }
+    // 8. DUAL_GLU without bias: { op, op, GLU } (skip = 2)
+    if (ggml_can_fuse_subgraph(cgraph, node_idx, { op, op, GGML_OP_GLU }, { node_idx + 2 })) {
+        ggml_tensor * glu = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * g_mm = glu->src[0];
+        const ggml_tensor * u_mm = glu->src[1];
+        const bool wired = (g_mm == cgraph->nodes[node_idx] && u_mm == cgraph->nodes[node_idx + 1]) ||
+                           (g_mm == cgraph->nodes[node_idx + 1] && u_mm == cgraph->nodes[node_idx]);
+        if (wired && g_mm->src[0] && g_mm->src[0]->type == GGML_TYPE_FTQ &&
+            u_mm->src[0] && u_mm->src[0]->type == GGML_TYPE_FTQ &&
+            u_mm->src[1] == g_mm->src[1]) {
+            out = {};
+            out.kind = ggml_vk_ftq_fusion::DUAL_GLU;
+            out.skip = 2;
+            out.up   = u_mm;
+            out.gate = g_mm;
+            out.dst  = glu;
+            if (vk_ftq_finalize_fusion(ctx, cgraph, node_idx, out)) {
+                return true;
+            }
+            out = {};
+        }
+    }
+    // 9 & 10. PACKED_GLU direct or EXT_UP_GLU direct: { op, GLU } (skip = 1)
+    if (ggml_can_fuse_subgraph(cgraph, node_idx, { op, GGML_OP_GLU }, { node_idx + 1 })) {
+        ggml_tensor * glu = cgraph->nodes[node_idx + 1];
+        if (glu->src[0] == first && glu->src[1] == nullptr && (first->src[0]->ne[1] % 2) == 0) {
+            out = {};
+            out.kind = ggml_vk_ftq_fusion::PACKED_GLU;
+            out.skip = 1;
+            out.up   = first;
+            out.dst  = glu;
+            if (vk_ftq_finalize_fusion(ctx, cgraph, node_idx, out)) {
+                return true;
+            }
+            out = {};
+        } else if (op == GGML_OP_MUL_MAT && glu->src[0] == first && glu->src[1] && glu->src[1] != first) {
+            out = {};
+            out.kind    = ggml_vk_ftq_fusion::EXT_UP_GLU;
+            out.skip    = 1;
+            out.up      = first;
+            out.up_bias = glu->src[1];
+            out.dst     = glu;
+            if (vk_ftq_finalize_fusion(ctx, cgraph, node_idx, out)) {
+                return true;
+            }
+            out = {};
+        }
+    }
+    // 11. ADD / ADD_ID: { op, bias_op } (skip = 1)
+    if (ggml_can_fuse_subgraph(cgraph, node_idx, { op, bias_op }, { node_idx + 1 })) {
+        ggml_tensor * add = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * bias = vk_ftq_bias_operand(add, first);
+        if (bias) {
+            out = {};
+            out.kind    = ggml_vk_ftq_fusion::ADD;
+            out.skip    = 1;
+            out.up      = first;
+            out.up_add  = add;
+            out.up_bias = bias;
+            out.dst     = add;
+            if (vk_ftq_finalize_fusion(ctx, cgraph, node_idx, out)) {
+                return true;
+            }
+            out = {};
+        }
+    }
+    return false;
+}
+
+void ggml_vk_ftq_compute_fused(
+    ggml_backend_vk_context * ctx,
+    vk_context & subctx,
+    const struct ggml_cgraph * cgraph,
+    int node_idx,
+    ggml_vk_ftq_f16_matmul_fn f16_matmul) {
+    GGML_UNUSED(f16_matmul);
+    const ggml_vk_ftq_fusion f = ctx->ftq_fusion;
+    GGML_ASSERT(f.kind != ggml_vk_ftq_fusion::NONE && f.up != nullptr && f.dst != nullptr);
+    GGML_UNUSED(cgraph);
+    GGML_UNUSED(node_idx);
+
+    FtqVkContextState * cs = get_ctx_state(ctx, true);
+    const bool cache = true;
+
+    // Run optional independent pre_mm first (e.g. QKV projection before attention gate)
+    if (f.pre_mm != nullptr) {
+        const ggml_tensor * pw = f.pre_mm->src[0];
+        const ggml_tensor * px = f.pre_mm->src[1];
+        vk_buffer bufpw = nullptr, bufpx = nullptr, bufpd = nullptr;
+        size_t offpw = 0, offpx = 0, offpd = 0;
+        GGML_ASSERT(resolve_tensor_buf(ctx, pw, bufpw, offpw));
+        GGML_ASSERT(resolve_tensor_buf(ctx, px, bufpx, offpx));
+        GGML_ASSERT(resolve_tensor_buf(ctx, f.pre_mm, bufpd, offpd));
+        const int64_t pK = pw->ne[0], pN = pw->ne[1], pB = px->ne[1];
+        uint32_t pcaps = 0;
+        auto wt_pre = get_ftq_weight(ctx, &subctx, cs, bufpw, offpw, pw->nb[2], pK, pN, cache, nullptr, &pcaps);
+        size_t px_span = 0, pd_span = 0;
+        GGML_ASSERT(tight_3d_span(static_cast<size_t>(pK) * sizeof(float), 1, 0, pB, px->nb[1], 1, 0, &px_span));
+        GGML_ASSERT(tight_3d_span(static_cast<size_t>(pN) * sizeof(float), 1, 0, pB, f.pre_mm->nb[1], 1, 0, &pd_span));
+
+        ftq_linear_op pop{};
+        ftq_linear_op_init(&pop);
+        pop.batch              = static_cast<uint32_t>(pB);
+        pop.x_dtype            = FTQ_DTYPE_F32;
+        pop.y_dtype            = FTQ_DTYPE_F32;
+        pop.prec_flags         = ggml_vk_ftq_prec_flags(f.pre_mm, (pB >= 16) && (pcaps & FTQ_WEIGHT_CAP_W8A8_ELIGIBLE) != 0u);
+        pop.x                  = make_checked_vk_slice(bufpx, offpx, px_span);
+        pop.x_row_stride_bytes = pB > 1 ? static_cast<uint64_t>(px->nb[1]) : 0u;
+        pop.y                  = make_checked_vk_slice(bufpd, offpd, pd_span);
+        pop.y_row_stride_bytes = pB > 1 ? static_cast<uint64_t>(f.pre_mm->nb[1]) : 0u;
+
+        ftq_ctx * fctx = get_or_create_vk_ftq_ctx(ctx->device);
+        ftq_op_check_arg arg{};
+        ftq_op_check_arg_init(&arg, FTQ_OP_LINEAR);
+        arg.weight  = wt_pre.get();
+        arg.op_desc = &pop;
+        ftq_op_requirements req{};
+        ftq_op_requirements_init(&req);
+        ftq_vk_check(ftq_op_check(fctx, &arg, &req), "ftq_op_check(pre_mm)");
+        GGML_ASSERT(req.supported != 0u);
+
+        ftq_vk_encoder * enc = begin_ftq_encoder(ctx, subctx, cs, req.scratch_bytes + req.scratch_align);
+        const ftq_cmd cmd = ftq_cmd_vulkan(enc, ftq_buf_null());
+        ftq_vk_check(ftq_linear(fctx, &cmd, wt_pre.get(), &pop), "ftq_linear(pre_mm)");
+        end_ftq_encoder(ctx, subctx, enc);
+    }
+
+    const ggml_tensor * src0 = f.up->src[0];
+    const ggml_tensor * src1 = f.up->src[1];
+    const int64_t K = src0->ne[0];
+    const int64_t N = src0->ne[1];
+    const size_t blob_bytes = static_cast<size_t>(src0->nb[2]);
+
+    vk_buffer buf0 = nullptr, buf1 = nullptr, bufd = nullptr;
+    size_t off0 = 0, off1 = 0, offd = 0;
+    GGML_ASSERT(resolve_tensor_buf(ctx, src0, buf0, off0));
+    GGML_ASSERT(resolve_tensor_buf(ctx, src1, buf1, off1));
+    GGML_ASSERT(resolve_tensor_buf(ctx, f.dst, bufd, offd));
+
+    if (f.kind == ggml_vk_ftq_fusion::MOE_WEIGHTED_REDUCE) {
+        const ggml_tensor * ids = f.up->src[2];
+        vk_buffer bufi = nullptr, bufp = nullptr, bufr = nullptr;
+        size_t offi = 0, offp = 0, offr = 0;
+        GGML_ASSERT(resolve_tensor_buf(ctx, ids, bufi, offi));
+        GGML_ASSERT(resolve_tensor_buf(ctx, f.probs, bufp, offp));
+        if (f.residual) {
+            GGML_ASSERT(resolve_tensor_buf(ctx, f.residual, bufr, offr));
+        }
+        const uint32_t n_slots   = static_cast<uint32_t>(src0->ne[2]);
+        const uint32_t top_k     = static_cast<uint32_t>(ids->ne[0]);
+        const uint32_t n_tokens  = static_cast<uint32_t>(ids->ne[1]);
+        const uint32_t n_x_slots = static_cast<uint32_t>(src1->ne[1]);
+        uint32_t caps = 0;
+        auto tbl = get_ftq_moe_table(ctx, &subctx, cs, buf0, off0, blob_bytes, n_slots, K, N, cache, &caps);
+        ftq_ctx * fctx = get_or_create_vk_ftq_ctx(ctx->device);
+
+        const uint32_t max_wg_y = std::max<uint32_t>(ctx->device->properties.limits.maxComputeWorkGroupCount[1], 1u);
+        const uint32_t max_chunk_tokens = std::max<uint32_t>(1u, max_wg_y / top_k);
+        const bool allow_w8a8 = (static_cast<uint64_t>(n_tokens) * top_k >= 16u) && (caps & FTQ_MOE_CAP_W8A8_ELIGIBLE) != 0u;
+        const uint32_t prec_flags = ggml_vk_ftq_prec_flags(f.up, allow_w8a8);
+
+        for (uint32_t t0 = 0; t0 < n_tokens; t0 += max_chunk_tokens) {
+            const uint32_t ct = std::min(max_chunk_tokens, n_tokens - t0);
+            size_t ids_span = 0, x_span = 0, p_span = 0, y_span = 0, r_span = 0;
+            GGML_ASSERT(tight_3d_span(sizeof(int32_t), top_k, ids->nb[0], ct, ids->nb[1], 1, 0, &ids_span));
+            GGML_ASSERT(tight_3d_span(static_cast<size_t>(K) * sizeof(float), 1, 0, n_x_slots, src1->nb[1], ct, src1->nb[2], &x_span));
+            GGML_ASSERT(tight_3d_span(sizeof(float), 1, 0, top_k, f.probs->nb[1], ct, f.probs->nb[2], &p_span));
+            GGML_ASSERT(tight_3d_span(static_cast<size_t>(N) * sizeof(float), 1, 0, ct, f.dst->nb[1], 1, 0, &y_span));
+            if (f.residual) {
+                GGML_ASSERT(tight_3d_span(static_cast<size_t>(N) * sizeof(float), 1, 0, ct, f.residual->nb[1], 1, 0, &r_span));
+            }
+            ftq_moe_routed_op mop{};
+            ftq_moe_routed_op_init(&mop);
+            mop.n_tokens                  = ct;
+            mop.top_k                     = top_k;
+            mop.n_x_slots                 = n_x_slots;
+            mop.n_logical_experts         = 0u;
+            mop.output_mode               = FTQ_MOE_OUT_WEIGHTED_REDUCE;
+            mop.x_dtype                   = FTQ_DTYPE_F32;
+            mop.y_dtype                   = FTQ_DTYPE_F32;
+            mop.prec_flags                = prec_flags;
+            mop.ids                       = make_checked_vk_slice(bufi, offi + static_cast<size_t>(t0) * ids->nb[1], ids_span);
+            mop.x                         = make_checked_vk_slice(buf1, off1 + static_cast<size_t>(t0) * src1->nb[2], x_span);
+            mop.y                         = make_checked_vk_slice(bufd, offd + static_cast<size_t>(t0) * f.dst->nb[1], y_span);
+            mop.probs                     = make_checked_vk_slice(bufp, offp + static_cast<size_t>(t0) * f.probs->nb[2], p_span);
+            mop.residual                  = f.residual ? make_checked_vk_slice(bufr, offr + static_cast<size_t>(t0) * f.residual->nb[1], r_span) : ftq_buf_null();
+            mop.ids_slot_stride_bytes     = static_cast<uint64_t>(ids->nb[0]);
+            mop.ids_token_stride_bytes    = static_cast<uint64_t>(ids->nb[1]);
+            mop.x_slot_stride_bytes       = static_cast<uint64_t>(src1->nb[1]);
+            mop.x_token_stride_bytes      = static_cast<uint64_t>(src1->nb[2]);
+            mop.probs_slot_stride_bytes   = static_cast<uint64_t>(f.probs->nb[1]);
+            mop.probs_token_stride_bytes  = ct > 1u ? static_cast<uint64_t>(f.probs->nb[2]) : 0ull;
+            mop.residual_row_stride_bytes = (f.residual && ct > 1u) ? static_cast<uint64_t>(f.residual->nb[1]) : 0ull;
+            mop.y_slot_stride_bytes       = 0ull;
+            mop.y_token_stride_bytes      = ct > 1u ? static_cast<uint64_t>(f.dst->nb[1]) : 0ull;
+
+            ftq_op_check_arg arg{};
+            ftq_op_check_arg_init(&arg, FTQ_OP_MOE_ROUTED);
+            arg.moe_proj = ftq_proj(tbl.get(), 0u);
+            arg.op_desc  = &mop;
+            ftq_op_requirements req{};
+            ftq_op_requirements_init(&req);
+            ftq_vk_check(ftq_op_check(fctx, &arg, &req), "ftq_op_check(moe_weighted_reduce)");
+            if (req.supported == 0u) {
+                GGML_ABORT("ftq_op_check(moe_weighted_reduce) unsupported: %s", ftq_strerror(req.reject_reason));
+            }
+            ftq_vk_encoder * enc = begin_ftq_encoder(ctx, subctx, cs, req.scratch_bytes + req.scratch_align);
+            const ftq_cmd cmd = ftq_cmd_vulkan(enc, ftq_buf_null());
+            ftq_vk_check(ftq_moe_routed(fctx, &cmd, ftq_proj(tbl.get(), 0u), &mop), "ftq_moe_routed(weighted_reduce)");
+            end_ftq_encoder(ctx, subctx, enc);
+        }
+        return;
+    }
+
+    const bool packed = (f.kind == ggml_vk_ftq_fusion::PACKED_GLU || f.kind == ggml_vk_ftq_fusion::SITU);
+    const int64_t out_rows = packed ? (N / 2) : N;
+
+    if (f.up->op == GGML_OP_MUL_MAT) {
+        const int64_t B = src1->ne[1];
+        uint32_t caps_up = 0, caps_gate = 0;
+        auto wt_up = get_ftq_weight(ctx, &subctx, cs, buf0, off0, blob_bytes, K, N, cache, nullptr, &caps_up);
+        std::shared_ptr<ftq_weight> wt_gate;
+        if (f.gate) {
+            vk_buffer bufg = nullptr;
+            size_t offg = 0;
+            GGML_ASSERT(resolve_tensor_buf(ctx, f.gate->src[0], bufg, offg));
+            wt_gate = get_ftq_weight(ctx, &subctx, cs, bufg, offg, f.gate->src[0]->nb[2], K, N, cache, nullptr, &caps_gate);
+        }
+        ftq_epilogue ep{};
+        GGML_ASSERT(vk_ftq_build_epilogue(ctx, f, ep, true, wt_gate.get(), nullptr));
+
+        size_t x_span = 0, y_span = 0;
+        GGML_ASSERT(tight_3d_span(static_cast<size_t>(K) * sizeof(float), 1, 0, B, src1->nb[1], 1, 0, &x_span));
+        GGML_ASSERT(tight_3d_span(static_cast<size_t>(out_rows) * sizeof(float), 1, 0, B, f.dst->nb[1], 1, 0, &y_span));
+        const bool allow_w8a8 = (B >= 16) &&
+            (caps_up & FTQ_WEIGHT_CAP_W8A8_ELIGIBLE) != 0u &&
+            (!wt_gate || (caps_gate & FTQ_WEIGHT_CAP_W8A8_ELIGIBLE) != 0u);
+
+        ftq_linear_op lop{};
+        ftq_linear_op_init(&lop);
+        lop.batch              = static_cast<uint32_t>(B);
+        lop.x                  = make_checked_vk_slice(buf1, off1, x_span);
+        lop.x_row_stride_bytes = B > 1 ? static_cast<uint64_t>(src1->nb[1]) : 0u;
+        lop.x_dtype            = FTQ_DTYPE_F32;
+        lop.y                  = make_checked_vk_slice(bufd, offd, y_span);
+        lop.y_row_stride_bytes = B > 1 ? static_cast<uint64_t>(f.dst->nb[1]) : 0u;
+        lop.y_dtype            = FTQ_DTYPE_F32;
+        lop.prec_flags         = ggml_vk_ftq_prec_flags(f.up, allow_w8a8);
+        lop.epilogue           = &ep;
+
+        ftq_ctx * fctx = get_or_create_vk_ftq_ctx(ctx->device);
+        ftq_op_check_arg arg{};
+        ftq_op_check_arg_init(&arg, FTQ_OP_LINEAR);
+        arg.weight  = wt_up.get();
+        arg.op_desc = &lop;
+        ftq_op_requirements req{};
+        ftq_op_requirements_init(&req);
+        ftq_vk_check(ftq_op_check(fctx, &arg, &req), "ftq_op_check(linear_fused)");
+        if (req.supported == 0u) {
+            GGML_ABORT("ftq_op_check(linear_fused) unsupported: %s", ftq_strerror(req.reject_reason));
+        }
+
+        ftq_vk_encoder * enc = begin_ftq_encoder(ctx, subctx, cs, req.scratch_bytes + req.scratch_align);
+        const ftq_cmd cmd = ftq_cmd_vulkan(enc, ftq_buf_null());
+        ftq_vk_check(ftq_linear(fctx, &cmd, wt_up.get(), &lop), "ftq_linear(vulkan_fused)");
+        end_ftq_encoder(ctx, subctx, enc);
+        return;
+    }
+
+    // MoE fused epilogue
+    const ggml_tensor * ids = f.up->src[2];
+    vk_buffer bufi = nullptr;
+    size_t offi = 0;
+    GGML_ASSERT(resolve_tensor_buf(ctx, ids, bufi, offi));
+    const uint32_t n_slots   = static_cast<uint32_t>(src0->ne[2]);
+    const uint32_t top_k     = static_cast<uint32_t>(ids->ne[0]);
+    const uint32_t n_tokens  = static_cast<uint32_t>(ids->ne[1]);
+    const uint32_t n_x_slots = static_cast<uint32_t>(src1->ne[1]);
+    uint32_t caps_up = 0, caps_gate = 0;
+    auto tbl_up = get_ftq_moe_table(ctx, &subctx, cs, buf0, off0, blob_bytes, n_slots, K, N, cache, &caps_up);
+    std::shared_ptr<ftq_moe_table> tbl_gate;
+    if (f.gate) {
+        vk_buffer bufg = nullptr;
+        size_t offg = 0;
+        GGML_ASSERT(resolve_tensor_buf(ctx, f.gate->src[0], bufg, offg));
+        tbl_gate = get_ftq_moe_table(ctx, &subctx, cs, bufg, offg, f.gate->src[0]->nb[2], n_slots, K, N, cache, &caps_gate);
+    }
+    ftq_epilogue ep{};
+    GGML_ASSERT(vk_ftq_build_epilogue(ctx, f, ep, true, nullptr, tbl_gate.get()));
+
+    const uint32_t max_wg_y = std::max<uint32_t>(ctx->device->properties.limits.maxComputeWorkGroupCount[1], 1u);
+    const uint32_t max_chunk_tokens = std::max<uint32_t>(1u, max_wg_y / top_k);
+    const bool allow_w8a8 = (static_cast<uint64_t>(n_tokens) * top_k >= 16u) &&
+        (caps_up & FTQ_MOE_CAP_W8A8_ELIGIBLE) != 0u &&
+        (!tbl_gate || (caps_gate & FTQ_MOE_CAP_W8A8_ELIGIBLE) != 0u);
+    const uint32_t prec_flags = ggml_vk_ftq_prec_flags(f.up, allow_w8a8);
+    ftq_ctx * fctx = get_or_create_vk_ftq_ctx(ctx->device);
+
+    for (uint32_t t0 = 0; t0 < n_tokens; t0 += max_chunk_tokens) {
+        const uint32_t ct = std::min(max_chunk_tokens, n_tokens - t0);
+        size_t ids_span = 0, x_span = 0, y_span = 0;
+        GGML_ASSERT(tight_3d_span(sizeof(int32_t), top_k, ids->nb[0], ct, ids->nb[1], 1, 0, &ids_span));
+        GGML_ASSERT(tight_3d_span(static_cast<size_t>(K) * sizeof(float), 1, 0, n_x_slots, src1->nb[1], ct, src1->nb[2], &x_span));
+        GGML_ASSERT(tight_3d_span(static_cast<size_t>(out_rows) * sizeof(float), 1, 0, top_k, f.dst->nb[1], ct, f.dst->nb[2], &y_span));
+
+        ftq_epilogue chunk_ep = ep;
+        if (chunk_ep.bias_kind == FTQ_BIAS_FULL && t0 > 0) {
+            vk_buffer bb = nullptr;
+            size_t ob = 0;
+            GGML_ASSERT(resolve_tensor_buf(ctx, f.up_bias, bb, ob));
+            size_t b_span = 0;
+            GGML_ASSERT(tight_3d_span(static_cast<size_t>(out_rows) * sizeof(float), 1, 0, f.up_bias->ne[1], f.up_bias->nb[1], 1, 0, &b_span));
+            chunk_ep.bias = make_checked_vk_slice(bb, ob, b_span);
+        }
+
+        ftq_moe_routed_op mop{};
+        ftq_moe_routed_op_init(&mop);
+        mop.n_tokens               = ct;
+        mop.top_k                  = top_k;
+        mop.n_x_slots              = n_x_slots;
+        mop.n_logical_experts      = 0u;
+        mop.output_mode            = FTQ_MOE_OUT_SLOTS;
+        mop.x_dtype                = FTQ_DTYPE_F32;
+        mop.y_dtype                = FTQ_DTYPE_F32;
+        mop.prec_flags             = prec_flags;
+        mop.ids                    = make_checked_vk_slice(bufi, offi + static_cast<size_t>(t0) * ids->nb[1], ids_span);
+        mop.x                      = make_checked_vk_slice(buf1, off1 + static_cast<size_t>(t0) * src1->nb[2], x_span);
+        mop.y                      = make_checked_vk_slice(bufd, offd + static_cast<size_t>(t0) * f.dst->nb[2], y_span);
+        mop.ids_slot_stride_bytes  = static_cast<uint64_t>(ids->nb[0]);
+        mop.ids_token_stride_bytes = static_cast<uint64_t>(ids->nb[1]);
+        mop.x_slot_stride_bytes    = static_cast<uint64_t>(src1->nb[1]);
+        mop.x_token_stride_bytes   = static_cast<uint64_t>(src1->nb[2]);
+        mop.y_slot_stride_bytes    = static_cast<uint64_t>(f.dst->nb[1]);
+        mop.y_token_stride_bytes   = static_cast<uint64_t>(f.dst->nb[2]);
+        mop.epilogue               = &chunk_ep;
+
+        ftq_op_check_arg arg{};
+        ftq_op_check_arg_init(&arg, FTQ_OP_MOE_ROUTED);
+        arg.moe_proj = ftq_proj(tbl_up.get(), 0u);
+        arg.op_desc  = &mop;
+        ftq_op_requirements req{};
+        ftq_op_requirements_init(&req);
+        ftq_vk_check(ftq_op_check(fctx, &arg, &req), "ftq_op_check(moe_fused)");
+        if (req.supported == 0u) {
+            GGML_ABORT("ftq_op_check(moe_fused) unsupported: %s", ftq_strerror(req.reject_reason));
+        }
+
+        ftq_vk_encoder * enc = begin_ftq_encoder(ctx, subctx, cs, req.scratch_bytes + req.scratch_align);
+        const ftq_cmd cmd = ftq_cmd_vulkan(enc, ftq_buf_null());
+        ftq_vk_check(ftq_moe_routed(fctx, &cmd, ftq_proj(tbl_up.get(), 0u), &mop), "ftq_moe_routed(vulkan_fused)");
+        end_ftq_encoder(ctx, subctx, enc);
+    }
 }
 
 void ggml_vk_ftq_get_rows(
@@ -1463,6 +2715,7 @@ void ggml_vk_ftq_mul_mat(
         ((off1 % min_ssbo_align) == 0u && (offd % min_ssbo_align) == 0u);
     const bool dequant_candidate =
         f16_matmul != nullptr &&
+        ggml_vk_ftq_allow_fp16(mm_dst) &&
         ctx->num_additional_fused_ops == 0 &&
         ctx->device->fp16 &&
         ggml_vk_dim01_contiguous(src1) &&
@@ -1581,47 +2834,6 @@ void ggml_vk_ftq_mul_mat(
     GGML_ASSERT(tight_3d_span(static_cast<size_t>(K) * sizeof(float), 1, 0, B, src1->nb[1], 1, 0, &x_span));
     GGML_ASSERT(tight_3d_span(static_cast<size_t>(N) * sizeof(float), 1, 0, B, out_dst->nb[1], 1, 0, &y_span));
 
-    const uint32_t prec_flags = ggml_vk_ftq_prec_flags(mm_dst);
-    const bool has_add_fusion = (ctx->num_additional_fused_ops == 1 && cgraph->nodes[node_idx + 1]->op == GGML_OP_ADD);
-
-    if (has_add_fusion) {
-        const ggml_tensor * add = cgraph->nodes[node_idx + 1];
-        const ggml_tensor * bias = (add->src[0] == mm_dst) ? add->src[1] : add->src[0];
-        vk_buffer bufb = nullptr;
-        size_t offb = 0;
-        GGML_ASSERT(resolve_tensor_buf(ctx, bias, bufb, offb));
-        size_t b_span = 0;
-        GGML_ASSERT(tight_3d_span(static_cast<size_t>(N) * sizeof(float), 1, 0, B, bias->nb[1], 1, 0, &b_span));
-
-        auto wt = get_ftq_weight(ctx, &subctx, cs, buf0, off0, blob_bytes, K, N, cache);
-        ftq_ctx * fctx = nullptr;
-        ftq_vk_encoder * enc = begin_ftq_encoder(ctx, subctx, cs, estimate_dense_scratch_bytes(B, K, N), &fctx);
-        const ftq_cmd cmd = ftq_cmd_vulkan(enc, ftq_buf_null());
-
-        ftq_epilogue ep{};
-        ftq_epilogue_init(&ep);
-        ep.glu_op                = FTQ_GLU_NONE;
-        ep.bias_kind             = FTQ_BIAS_FULL;
-        ep.bias                  = make_checked_vk_slice(bufb, offb, b_span);
-        ep.bias_row_stride_bytes = static_cast<uint64_t>(bias->nb[1]);
-
-        ftq_linear_op lop{};
-        ftq_linear_op_init(&lop);
-        lop.batch              = static_cast<uint32_t>(B);
-        lop.x                  = make_checked_vk_slice(buf1, off1, x_span);
-        lop.x_row_stride_bytes = static_cast<uint64_t>(src1->nb[1]);
-        lop.x_dtype            = FTQ_DTYPE_F32;
-        lop.y                  = make_checked_vk_slice(bufd, offd, y_span);
-        lop.y_row_stride_bytes = static_cast<uint64_t>(out_dst->nb[1]);
-        lop.y_dtype            = FTQ_DTYPE_F32;
-        lop.prec_flags         = prec_flags;
-        lop.epilogue           = &ep;
-
-        ftq_vk_check(ftq_linear(fctx, &cmd, wt.get(), &lop), "ftq_linear(vulkan+add)");
-        end_ftq_encoder(ctx, subctx, enc);
-        return;
-    }
-
     if (prefill_wts.empty()) {
         prefill_wts.reserve(static_cast<size_t>(ne02 * ne03));
         for (int64_t i03 = 0; i03 < ne03; ++i03) {
@@ -1631,6 +2843,13 @@ void ggml_vk_ftq_mul_mat(
             }
         }
     }
+
+    uint32_t caps0 = 0;
+    if (ne02 == 1 && ne03 == 1) {
+        (void) get_ftq_weight(ctx, &subctx, cs, buf0, off0, blob_bytes, K, N, cache, nullptr, &caps0);
+    }
+    const bool allow_w8a8 = (B >= 16) && (ne02 == 1 && ne03 == 1) && (caps0 & FTQ_WEIGHT_CAP_W8A8_ELIGIBLE) != 0u;
+    const uint32_t prec_flags = ggml_vk_ftq_prec_flags(mm_dst, allow_w8a8);
 
     ftq_ctx * fctx = nullptr;
     ftq_vk_encoder * enc = begin_ftq_encoder(ctx, subctx, cs, estimate_dense_scratch_bytes(B, K, N), &fctx);
@@ -1987,12 +3206,14 @@ void ggml_vk_ftq_mul_mat_id(
         return;
     }
 
-    auto tbl = get_ftq_moe_table(ctx, &subctx, cs, buf0, off0, blob_stride, n_slots, K, N, cache);
+    uint32_t moe_caps = 0;
+    auto tbl = get_ftq_moe_table(ctx, &subctx, cs, buf0, off0, blob_stride, n_slots, K, N, cache, &moe_caps);
     ftq_ctx * fctx = get_or_create_vk_ftq_ctx(ctx->device);
 
     const uint32_t max_wg_y = std::max<uint32_t>(ctx->device->properties.limits.maxComputeWorkGroupCount[1], 1u);
     const uint32_t max_chunk_tokens = std::max<uint32_t>(1u, max_wg_y / top_k);
-    const uint32_t prec_flags = ggml_vk_ftq_prec_flags(dst);
+    const bool allow_w8a8 = (static_cast<uint64_t>(n_tokens) * top_k >= 16u) && (moe_caps & FTQ_MOE_CAP_W8A8_ELIGIBLE) != 0u;
+    const uint32_t prec_flags = ggml_vk_ftq_prec_flags(dst, allow_w8a8);
 
     ftq_moe_routed_op mop{};
     ftq_moe_routed_op_init(&mop);

@@ -1478,6 +1478,36 @@ class vk_perf_logger {
 struct vk_epilogue;
 struct vk_epilogue_cache;
 
+struct ggml_vk_ftq_fusion {
+    enum Kind {
+        NONE = 0,
+        ADD,                 // MUL_MAT + ADD (BCAST/FULL) or MUL_MAT_ID + ADD_ID (EXPERT)
+        DUAL_GLU,            // 2x MUL_MAT[_ID] [+ ADD[_ID]] + GLU
+        PACKED_GLU,          // MUL_MAT[_ID] + [VIEW, VIEW] + [CONT, CONT] + GLU
+        EXT_UP_GLU,          // MUL_MAT + [pre_mm] + [VIEW, CONT] + GLU
+        SITU,                // MUL_MAT[_ID] + packed SITU chain (7 or 10 logical nodes)
+        MOE_WEIGHTED_REDUCE, // MUL_MAT_ID + MUL(probs) + k*VIEW + (k-1)*ADD [+ ADD(residual)]
+    };
+
+    Kind                kind           = NONE;
+    int                 skip           = 0;
+    int                 pre_mm_offset  = -1;
+    const ggml_tensor * up             = nullptr;
+    const ggml_tensor * gate           = nullptr;
+    ggml_tensor *       pre_mm         = nullptr;
+    const ggml_tensor * up_add         = nullptr;
+    const ggml_tensor * gate_add       = nullptr;
+    const ggml_tensor * up_bias        = nullptr;
+    const ggml_tensor * gate_bias      = nullptr;
+    const ggml_tensor * probs          = nullptr;
+    const ggml_tensor * residual       = nullptr;
+    ggml_tensor *       dst            = nullptr;
+    bool                packed_swapped = false;
+    bool                in_place_bias  = false;
+    float               situ_beta      = 0.0f;
+    float               situ_lb        = 0.0f;
+};
+
 // The arguments of an epilogue dispatch: the anchor's push constants and buffers, then the epilogue's.
 struct vk_epilogue_dispatch_args {
     std::vector<uint32_t>                 push_constants;
@@ -1636,6 +1666,9 @@ struct ggml_backend_vk_context {
     bool fused_hc_post_gate {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     vk_moe_fusion fused_moe {VK_MOE_NONE};
+#ifdef GGML_USE_FTQ
+    ggml_vk_ftq_fusion ftq_fusion {};
+#endif
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;
