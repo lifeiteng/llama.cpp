@@ -924,6 +924,55 @@ static bool test_gpu_f32_prec_contract(const backend_run & br, const ftq_case & 
             printf("  [PASS] %s rel_err=%.3e\n", label, err);
         }
     }
+
+    // 3) EXT_UP_GLU pre_mm with explicit GGML_PREC_F32 on src1 at B=160 must stay accurate.
+    if (std::strstr(br.name, "CUDA") != nullptr) {
+        const int64_t K = c.K, N = c.N, B = 160;
+        std::mt19937 rng(9301);
+        std::vector<float> x(K * B);
+        fill_rand(x, rng);
+        for (int64_t b = 0; b < B; ++b) {
+            x[b * K + (b * 17 + 5) % K] = 25.0f;
+        }
+        std::vector<float> ref_pre(N * B), ref_gate(N * B), ref_glu(N * B);
+        for (int64_t b = 0; b < B; ++b) {
+            TEST_ASSERT(test_ftq_gemv_f32(&t, x.data() + b * K, ref_pre.data() + b * N) == FTQ_OK, "ref pre gemv");
+            TEST_ASSERT(test_ftq_gemv_f32(&t, x.data() + b * K, ref_gate.data() + b * N) == FTQ_OK, "ref gate gemv");
+        }
+        for (size_t i = 0; i < ref_glu.size(); ++i) {
+            ref_glu[i] = (ref_gate[i] / (1.0f + std::exp(-ref_gate[i]))) * ref_pre[i];
+        }
+        char label[256];
+        snprintf(label, sizeof(label), "%-8s PREC_F32(ext_up pre_mm) %-14s B=%" PRId64, br.name, c.name.c_str(), B);
+        ggml_init_params ip = { ggml_tensor_overhead() * 24 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx_w = ggml_init(ip);
+        ggml_context * ctx   = ggml_init(ip);
+        ggml_tensor * tw = ftq_new_tensor(ctx_w, c);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(tw, c.data.data(), 0, c.data.size());
+        ggml_tensor * tx     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, B);
+        ggml_tensor * gate   = ggml_mul_mat(ctx, tw, tx);
+        ggml_tensor * pre_mm = ggml_mul_mat(ctx, tw, tx);
+        const bool set_ok = ggml_prec_set_src(pre_mm, GGML_PREC_F32, 1);
+        GGML_ASSERT(set_ok);
+        ggml_tensor * vw   = ggml_view_2d(ctx, pre_mm, N, B, pre_mm->nb[1], 0);
+        ggml_tensor * c_up = ggml_cont(ctx, vw);
+        ggml_tensor * glu  = ggml_swiglu_split(ctx, gate, c_up);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+        ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, pre_mm);
+        ggml_build_forward_expand(gf, glu);
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s: compute failed", label);
+        std::vector<float> pre_out(ref_pre.size()), glu_out(ref_glu.size());
+        ggml_backend_tensor_get(pre_mm, pre_out.data(), 0, pre_out.size() * sizeof(float));
+        ggml_backend_tensor_get(glu, glu_out.data(), 0, glu_out.size() * sizeof(float));
+        ggml_backend_buffer_free(buf); ggml_backend_buffer_free(buf_w); ggml_free(ctx); ggml_free(ctx_w);
+        double e_pre = rel_err(pre_out.data(), ref_pre.data(), ref_pre.size());
+        TEST_ASSERT(std::isfinite(e_pre) && e_pre < 1e-4, "%s: pre_mm rel_err=%.3e", label, e_pre);
+        printf("  [PASS] %s pre_mm_rel_err=%.3e\n", label, e_pre);
+    }
     return true;
 }
 
@@ -1595,10 +1644,10 @@ static bool test_cpu_ftq_reuse(const backend_run & br) {
 }
 
 static bool test_get_rows(const backend_run & br, const ftq_case & c, bool resident = true, int iterations = 2) {
-    const std::vector<int32_t> rows = { 0, 17, (int32_t) c.N - 1, (int32_t) c.N/2, 1, (int32_t) c.N - 1 };
+    const std::vector<int32_t> rows = { -1, 0, 17, (int32_t) c.N - 1, (int32_t) c.N, (int32_t) c.N / 2, 1, (int32_t) c.N + 7, (int32_t) c.N - 1 };
     const int64_t n_rows = (int64_t) rows.size();
 
-    std::vector<float> ref(c.K*n_rows*c.n_exp);
+    std::vector<float> ref(c.K*n_rows*c.n_exp, 0.0f);
     for (int64_t e = 0; e < c.n_exp; ++e) {
         ftq_tensor t;
         if (!ftq_case_view(c, e, t)) {
@@ -1607,7 +1656,9 @@ static bool test_get_rows(const backend_run & br, const ftq_case & c, bool resid
         std::vector<float> W(c.N*c.K);
         TEST_ASSERT(test_ftq_decode_f32(&t, W.data(), c.K*sizeof(float)) == FTQ_OK, "ref decode");
         for (int64_t i = 0; i < n_rows; ++i) {
-            memcpy(ref.data() + (e*n_rows + i)*c.K, W.data() + rows[i]*c.K, c.K*sizeof(float));
+            if (rows[i] >= 0 && rows[i] < (int32_t) c.N) {
+                memcpy(ref.data() + (e*n_rows + i)*c.K, W.data() + rows[i]*c.K, c.K*sizeof(float));
+            }
         }
     }
 
@@ -2594,6 +2645,99 @@ static bool test_vk_ftq_fusion_contracts(
         double e = rel_err(out.data(), ref.data(), ref.size());
         TEST_ASSERT(std::isfinite(e) && e < 1e-4, "vk PACKED_GLU err=%.3e", e);
         printf("  [PASS] %-8s FUSION_CHECK PACKED_GLU          fused=1 rel_err=%.2e\n", br.name, e);
+    }
+
+    // 6. B2 regression: MOE_WEIGHTED_REDUCE must NOT consume an interior partial sum as residual.
+    {
+        const int64_t K = moe_c.K, N = moe_c.N, E = moe_c.n_exp, top_k = 3, T = 1;
+        std::mt19937 rng(7106);
+        std::vector<float> x(K * T), probs(top_k * T), ref(N * T, 0.0f);
+        fill_rand(x, rng); fill_rand(probs, rng);
+        std::vector<int32_t> ids(top_k * T);
+        for (int64_t s = 0; s < top_k; ++s) ids[s] = (int32_t) (s % E);
+        std::vector<std::vector<float>> ev(top_k, std::vector<float>(N));
+        for (int64_t s = 0; s < top_k; ++s) {
+            ftq_tensor ft{};
+            TEST_ASSERT(ftq_case_view(moe_c, ids[s], ft), "view");
+            TEST_ASSERT(test_ftq_gemv_f32(&ft, x.data(), ev[s].data()) == FTQ_OK, "gemv");
+            for (int64_t r = 0; r < N; ++r) ev[s][r] *= probs[s];
+        }
+        for (int64_t r = 0; r < N; ++r) {
+            const float a = ev[0][r] + ev[1][r];
+            const float b = a + ev[2][r];
+            ref[r] = b + a;
+        }
+        ggml_init_params ip = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx_w = ggml_init(ip);
+        ggml_context * ctx   = ggml_init(ip);
+        ggml_tensor * tw = ftq_new_tensor(ctx_w, moe_c);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(tw, moe_c.data.data(), 0, moe_c.data.size());
+        ggml_tensor * tx    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, T);
+        ggml_tensor * tids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, T);
+        ggml_tensor * tprob = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, top_k, T);
+        ggml_tensor * mm    = ggml_mul_mat_id(ctx, tw, tx, tids);
+        ggml_tensor * mul   = ggml_mul(ctx, mm, tprob);
+        ggml_tensor * v0    = ggml_view_2d(ctx, mul, N, T, mul->nb[2], 0);
+        ggml_tensor * v1    = ggml_view_2d(ctx, mul, N, T, mul->nb[2], (size_t) 1 * mul->nb[1]);
+        ggml_tensor * v2    = ggml_view_2d(ctx, mul, N, T, mul->nb[2], (size_t) 2 * mul->nb[1]);
+        ggml_tensor * a     = ggml_add(ctx, v0, v1);
+        ggml_tensor * b     = ggml_add(ctx, a, v2);
+        ggml_tensor * dst   = ggml_add(ctx, b, a);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+        ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
+        ggml_backend_tensor_set(tids, ids.data(), 0, ids.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(tprob, probs.data(), 0, probs.size() * sizeof(float));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, dst);
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "vk MOE_REDUCE interior res compute");
+        std::vector<float> out((size_t) ggml_nelements(dst));
+        ggml_backend_tensor_get(dst, out.data(), 0, out.size() * sizeof(float));
+        ggml_backend_buffer_free(buf); ggml_backend_buffer_free(buf_w); ggml_free(ctx); ggml_free(ctx_w);
+        double e = rel_err(out.data(), ref.data(), ref.size());
+        TEST_ASSERT(std::isfinite(e) && e < 1e-4, "vk MOE_REDUCE interior res err=%.3e", e);
+        printf("  [PASS] %-8s FUSION_CHECK MOE_REDUCE_INT_RES        rel_err=%.2e\n", br.name, e);
+    }
+
+    // 7. N2 regression: EXT_UP_GLU { MUL_MAT, VIEW, CONT, GLU } must fuse cleanly.
+    {
+        const int64_t K = dense_c.K, N = dense_c.N;
+        std::mt19937 rng(7107);
+        std::vector<float> x(K), ext_up(N), rg, ref(N);
+        fill_rand(x, rng);
+        fill_rand(ext_up, rng);
+        ref_mul_mat(dense_c, x, 1, rg);
+        for (int64_t r = 0; r < N; ++r) ref[r] = ftq_silu(rg[r]) * ext_up[r];
+        ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx_w = ggml_init(ip);
+        ggml_context * ctx   = ggml_init(ip);
+        ggml_tensor * tw = ftq_new_tensor(ctx_w, dense_c);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(tw, dense_c.data.data(), 0, dense_c.data.size());
+        ggml_tensor * tx  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
+        ggml_tensor * te  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, 1);
+        ggml_tensor * mm  = ggml_mul_mat(ctx, tw, tx);
+        ggml_tensor * vw  = ggml_view_2d(ctx, te, N, 1, te->nb[1], 0);
+        ggml_tensor * c_u = ggml_cont(ctx, vw);
+        ggml_tensor * glu = ggml_swiglu_split(ctx, mm, c_u);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+        ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
+        ggml_backend_tensor_set(te, ext_up.data(), 0, ext_up.size() * sizeof(float));
+        std::vector<float> sent((size_t) ggml_nelements(mm), sentinel_val);
+        ggml_backend_tensor_set(mm, sent.data(), 0, sent.size() * sizeof(float));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, glu);
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "vk EXT_UP_GLU view compute");
+        std::vector<float> mm_out(sent.size()), out((size_t) ggml_nelements(glu));
+        ggml_backend_tensor_get(mm, mm_out.data(), 0, mm_out.size() * sizeof(float));
+        ggml_backend_tensor_get(glu, out.data(), 0, out.size() * sizeof(float));
+        ggml_backend_buffer_free(buf); ggml_backend_buffer_free(buf_w); ggml_free(ctx); ggml_free(ctx_w);
+        TEST_ASSERT(check_fused_mm_untouched(mm_out, "Vulkan0 EXT_UP_GLU(VIEW)"), "vk EXT_UP_GLU(VIEW) not fused");
+        double e = rel_err(out.data(), ref.data(), ref.size());
+        TEST_ASSERT(std::isfinite(e) && e < 1e-4, "vk EXT_UP_GLU(VIEW) err=%.3e", e);
+        printf("  [PASS] %-8s FUSION_CHECK EXT_UP_GLU(VIEW)    fused=1 rel_err=%.2e\n", br.name, e);
     }
 
     (void) moe_up_c;
