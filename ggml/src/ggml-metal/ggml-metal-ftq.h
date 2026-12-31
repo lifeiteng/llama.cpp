@@ -23,7 +23,7 @@ void ggml_metal_ftq_encode_get_rows(
 
 // encodes the FTQ part of op into cmd_buf (optionally borrowing an open compute encoder)
 // returns true if dst is complete (single src1 row, fused FTQ gemv / gemm / moe)
-// returns false if the weights were dequantized to F16 [K, N, ne02, ne03] in *bid_w16 and op must be computed from there
+// returns false if the weights were dequantized to F16 or F32 [K, N, ne02, ne03] in *bid_w16 (type in *out_w_type) and op must be computed from there
 bool ggml_metal_ftq_encode(
         ggml_metal_device_t          dev,
         ggml_metal_cmd_buf_t         cmd_buf,
@@ -34,7 +34,8 @@ bool ggml_metal_ftq_encode(
         struct ggml_metal_buffer_id  bid_src1,
         struct ggml_metal_buffer_id  bid_src2,
         struct ggml_metal_buffer_id  bid_dst,
-        struct ggml_metal_buffer_id * bid_w16);
+        struct ggml_metal_buffer_id * bid_w16,
+        enum ggml_type              * out_w_type);
 
 // a FTQ GEMM + epilogue group, resolved from the nodes of a GGML_METAL_FUSION_FTQ pattern:
 //   dst = up + up_bias                                    (MUL_MAT[_ID] + ADD[_ID])

@@ -3110,10 +3110,11 @@ static int ggml_metal_op_mul_mat_ftq(ggml_metal_op_t ctx, int idx) {
     const bool can_borrow = !(op->op == GGML_OP_MUL_MAT && ggml_nrows(op->src[1]) == 1 && (bid_dst.offs & 3u) != 0);
 
     ggml_metal_buffer_id bid_w16 = { nullptr, 0 };
+    enum ggml_type w_type = GGML_TYPE_F16;
     bool done = false;
     if (can_borrow) {
         done = ggml_metal_ftq_encode(ctx->dev, ctx->cmd_buf, ctx->enc, ctx->use_concurrency, op,
-                ggml_metal_get_buffer_id(src0), bid_src1, bid_src2, bid_dst, &bid_w16);
+                ggml_metal_get_buffer_id(src0), bid_src1, bid_src2, bid_dst, &bid_w16, &w_type);
         if (done) {
             return 1;
         }
@@ -3128,7 +3129,7 @@ static int ggml_metal_op_mul_mat_ftq(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_free(ctx->enc);
 
         done = ggml_metal_ftq_encode(ctx->dev, ctx->cmd_buf, nullptr, false, op,
-                ggml_metal_get_buffer_id(src0), bid_src1, bid_src2, bid_dst, &bid_w16);
+                ggml_metal_get_buffer_id(src0), bid_src1, bid_src2, bid_dst, &bid_w16, &w_type);
 
         ctx->enc = ggml_metal_encoder_init(ctx->cmd_buf, ctx->use_concurrency);
         if (ctx->mem_ranges) {
@@ -3144,8 +3145,8 @@ static int ggml_metal_op_mul_mat_ftq(ggml_metal_op_t ctx, int idx) {
     }
 
     ggml_tensor w16 = *src0;
-    w16.type  = GGML_TYPE_F16;
-    w16.nb[0] = ggml_type_size(GGML_TYPE_F16);
+    w16.type  = w_type;
+    w16.nb[0] = ggml_type_size(w_type);
     w16.nb[1] = w16.nb[0]*w16.ne[0];
     w16.nb[2] = w16.nb[1]*w16.ne[1];
     w16.nb[3] = w16.nb[2]*w16.ne[2];

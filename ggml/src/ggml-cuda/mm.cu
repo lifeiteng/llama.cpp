@@ -496,6 +496,12 @@ static bool ggml_cuda_mmf_can_read(const ggml_tensor * src0, const ggml_tensor *
     return src1->type == GGML_TYPE_F32 && ggml_cuda_is_aligned(src0, 4) && ggml_cuda_is_aligned(src1, 2*sizeof(float));
 }
 
+static bool ggml_cuda_mmf_allowed_for_prec(const ggml_tensor * src0, const ggml_tensor * dst) {
+    // F32 MMF uses TF32 tensor cores on Ampere+, which violates explicit GGML_PREC_F32.
+    return !(src0->type == GGML_TYPE_F32 &&
+        (ggml_prec_get_acc(dst) == GGML_PREC_F32 || ggml_prec_get_src(dst, 1) == GGML_PREC_F32));
+}
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -569,7 +575,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
         return false;
     }
-    if (ggml_cuda_mmf_can_read(src0, src1) && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+    if (ggml_cuda_mmf_allowed_for_prec(src0, dst) && ggml_cuda_mmf_can_read(src0, src1) && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         if (dst->type != GGML_TYPE_F32) {
             // MMF writes only F32
             ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {
@@ -638,7 +644,7 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
         return false;
     }
 
-    if (ggml_cuda_mmf_can_read(src0, src1) && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+    if (ggml_cuda_mmf_allowed_for_prec(src0, dst) && ggml_cuda_mmf_can_read(src0, src1) && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
         return false;
     }
 
@@ -700,7 +706,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return scale_fold;
         }
 
-        if (ggml_cuda_mmf_can_read(src0, src1) && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+        if (ggml_cuda_mmf_allowed_for_prec(src0, dst) && ggml_cuda_mmf_can_read(src0, src1) && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
             if (dst->type != GGML_TYPE_F32) {
                 // MMF writes only F32
                 ggml_cuda_mul_mat_via_type(ctx, dst, GGML_TYPE_F32, [&](ggml_tensor * dst_f32) {

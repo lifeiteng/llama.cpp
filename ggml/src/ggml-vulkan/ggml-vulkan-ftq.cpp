@@ -2524,7 +2524,8 @@ void ggml_vk_ftq_get_rows(
         }
     }
 
-    bool needs_f32_decode_fallback = any_rot_out || test_host_fallback();
+    bool needs_f32_decode_fallback = any_rot_out || test_host_fallback() ||
+        ((off1 & 3u) != 0u) || ((offd & 3u) != 0u);
     if (!needs_f32_decode_fallback) {
         ftq_ctx * fctx = nullptr;
         ftq_vk_encoder * enc = begin_ftq_encoder(ctx, subctx, cs, 0u, &fctx);
@@ -2910,7 +2911,7 @@ void ggml_vk_ftq_mul_mat_id(
                 (!x_need_stage || x_span <= max_ssbo_aligned) &&
                 (!y_need_stage || y_span <= max_ssbo_aligned) &&
                 (f32_mul_mat_id != nullptr) &&
-                (n_tokens <= 8u || (has_native_f32_mmi && top_k <= 65536u && n_tokens <= 65536u));
+                (n_tokens <= 8u || (has_native_f32_mmi && (!ctx->device->fp16 || ggml_vk_ftq_allow_fp16(dst)) && top_k <= 65536u && n_tokens <= 65536u));
         }
 
         if (!gpu_f32_ok || test_host_fallback()) {

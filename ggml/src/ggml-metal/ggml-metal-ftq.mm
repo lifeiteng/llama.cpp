@@ -1118,7 +1118,8 @@ bool ggml_metal_ftq_encode(
         struct ggml_metal_buffer_id  bid_src1,
         struct ggml_metal_buffer_id  bid_src2,
         struct ggml_metal_buffer_id  bid_dst,
-        struct ggml_metal_buffer_id * bid_w16) {
+        struct ggml_metal_buffer_id * bid_w16,
+        enum ggml_type              * out_w_type) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
     const ggml_tensor * ids  = op->op == GGML_OP_MUL_MAT_ID ? op->src[2] : nullptr;
@@ -1318,7 +1319,9 @@ bool ggml_metal_ftq_encode(
             w_mats.push_back(ggml_metal_ftq_get_tensor(st, lock, cmd_buf, buf0, bid_src0.offs + im*blob, blob, K, N, cache));
         }
 
-        const size_t mat_bytes = (size_t) K*N*sizeof(uint16_t);
+        const bool use_f32 = !ggml_metal_ftq_allow_fp16(op);
+        const size_t elem_size = use_f32 ? sizeof(float) : sizeof(uint16_t);
+        const size_t mat_bytes = (size_t) K*N*elem_size;
         GGML_ASSERT(n_mats > 0 && mat_bytes <= SIZE_MAX / (size_t) n_mats);
         id<MTLBuffer> sw = ggml_metal_ftq_checkout_scratch(st, cmd, mat_bytes*(size_t) n_mats);
 
@@ -1327,11 +1330,11 @@ bool ggml_metal_ftq_encode(
             ftq_decode_op_init(&dop);
             dop.tile_row_begin       = 0u;
             dop.tile_row_end         = 0u;
-            dop.dst_dtype            = FTQ_DTYPE_F16;
+            dop.dst_dtype            = use_f32 ? FTQ_DTYPE_F32 : FTQ_DTYPE_F16;
             dop.domain               = FTQ_DOMAIN_LOGICAL;
             dop.flags                = FTQ_DECODE_DEFAULT;
             dop.dst                  = ftq_buf_mtl((__bridge void *) sw, (uint64_t) im * (uint64_t) mat_bytes, (uint64_t) mat_bytes);
-            dop.dst_row_stride_bytes = (uint64_t) K * sizeof(uint16_t);
+            dop.dst_row_stride_bytes = (uint64_t) K * elem_size;
 
             ggml_metal_ftq_check(
                 ftq_decode(st->ctx, &cmd_mtl, w_mats[(size_t) im].weight.get(), &dop),
@@ -1341,6 +1344,9 @@ bool ggml_metal_ftq_encode(
         // sw is retained by cmd, it was bound by the dequantization encoders
         bid_w16->metal = (__bridge void *) sw;
         bid_w16->offs  = 0;
+        if (out_w_type) {
+            *out_w_type = use_f32 ? GGML_TYPE_F32 : GGML_TYPE_F16;
+        }
 
         return false;
     }
