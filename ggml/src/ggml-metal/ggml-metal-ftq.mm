@@ -112,6 +112,7 @@ struct ggml_metal_ftq_entry {
     uint32_t       cols = 0;
     uint32_t       rows = 0;
     uint32_t       caps = 0;
+    uint32_t       flags = 0;
 };
 
 struct ggml_metal_ftq_moe_key {
@@ -617,7 +618,7 @@ static ggml_metal_ftq_entry ggml_metal_ftq_get_tensor(
     ggml_metal_ftq_check(ftq_weight_get_info(raw, &winfo), "ftq_weight_get_info");
 
     ftq_weight_ptr w(raw, ftq_weight_destroy);
-    const ggml_metal_ftq_entry entry = { w, lay.fmt.cols, lay.fmt.rows, winfo.caps };
+    const ggml_metal_ftq_entry entry = { w, lay.fmt.cols, lay.fmt.rows, winfo.caps, lay.fmt.flags };
     if (eff_cache) {
         st->tensors[key] = entry;
     }
@@ -831,15 +832,7 @@ bool ggml_metal_ftq_supports_op(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
 
-    if (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) {
-        return false;
-    }
-
-    if (src0->type != GGML_TYPE_FTQ || src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
-        return false;
-    }
-
-    if (ggml_get_src_scale(op, 0) != nullptr || ggml_get_src_scale(op, 1) != nullptr) {
+    if (!src0 || !src1 || src0->type != GGML_TYPE_FTQ) {
         return false;
     }
 
@@ -851,6 +844,31 @@ bool ggml_metal_ftq_supports_op(const struct ggml_tensor * op) {
         return false;
     }
 
+    if (op->op == GGML_OP_GET_ROWS) {
+        return op->type == GGML_TYPE_F32 &&
+               src1->type == GGML_TYPE_I32 &&
+               src1->nb[0] == sizeof(int32_t) &&
+               (src1->nb[1] & 3u) == 0u &&
+               (src1->nb[2] & 3u) == 0u &&
+               op->nb[0] == sizeof(float) &&
+               (op->nb[1] & 3u) == 0u &&
+               (op->nb[2] & 3u) == 0u &&
+               (op->nb[3] & 3u) == 0u &&
+               op->nb[1] >= (size_t) src0->ne[0] * sizeof(float);
+    }
+
+    if (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+
+    if (src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (ggml_get_src_scale(op, 0) != nullptr || ggml_get_src_scale(op, 1) != nullptr) {
+        return false;
+    }
+
     if (op->op == GGML_OP_MUL_MAT_ID) {
         if (op->src[2] == nullptr || op->src[2]->type != GGML_TYPE_I32 || src0->ne[3] != 1) {
             return false;
@@ -858,6 +876,132 @@ bool ggml_metal_ftq_supports_op(const struct ggml_tensor * op) {
     }
 
     return true;
+}
+
+bool ggml_metal_ftq_encode_get_rows(
+        ggml_metal_device_t          dev,
+        ggml_metal_cmd_buf_t         cmd_buf,
+        ggml_metal_encoder_t         enc,
+        bool                         is_concurrent,
+        const struct ggml_tensor   * op,
+        struct ggml_metal_buffer_id  bid_src0,
+        struct ggml_metal_buffer_id  bid_src1,
+        struct ggml_metal_buffer_id  bid_dst,
+        struct ggml_metal_buffer_id * bid_w32) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    GGML_ASSERT(src0->type == GGML_TYPE_FTQ && src1->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32);
+
+    const int64_t K      = src0->ne[0];
+    const int64_t N      = src0->ne[1];
+    const int64_t ne02   = src0->ne[2];
+    const int64_t ne03   = src0->ne[3];
+    const int64_t n_mats = ne02 * ne03;
+    const size_t  blob   = src0->nb[2];
+
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne11 = src1->ne[1];
+    const int64_t ne12 = src1->ne[2];
+    if (ne10 == 0 || ne11 == 0 || ne12 == 0) {
+        return true;
+    }
+    const int64_t r2 = std::max<int64_t>(ne11 / ne02, 1);
+    const int64_t r3 = std::max<int64_t>(ne12 / ne03, 1);
+
+    const bool cache = ggml_metal_ftq_cacheable(src0);
+    ggml_metal_ftq_state * st = ggml_metal_ftq_get_state(dev);
+
+    void * raw_enc = enc ? ggml_metal_encoder_raw(enc) : nullptr;
+    const ftq_cmd cmd_mtl = ftq_cmd_metal(
+        cmd_buf,
+        raw_enc,
+        ftq_buf_null(),
+        (raw_enc != nullptr && is_concurrent) ? FTQ_CMD_MTL_CONCURRENT : FTQ_CMD_DEFAULT);
+
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmd  = (__bridge id<MTLCommandBuffer>) cmd_buf;
+        id<MTLBuffer>        buf0 = (__bridge id<MTLBuffer>) bid_src0.metal;
+        if (cmd_buf != nullptr) {
+            GGML_ASSERT(cmd.retainedReferences);
+        }
+
+        std::unique_lock<std::mutex> lock(st->mtx);
+        ggml_metal_ftq_ensure_init(st);
+
+        std::vector<ggml_metal_ftq_entry> w_mats;
+        w_mats.reserve((size_t) n_mats);
+        bool any_rot_out_non_tile = false;
+        for (int64_t i03 = 0; i03 < ne03; ++i03) {
+            for (int64_t i02 = 0; i02 < ne02; ++i02) {
+                const size_t slice_off0 = bid_src0.offs + (size_t) i02 * src0->nb[2] + (size_t) i03 * src0->nb[3];
+                auto entry = ggml_metal_ftq_get_tensor(st, lock, cmd_buf, buf0, slice_off0, blob, K, N, cache);
+                if ((entry.flags & FTQ_FLAG_ROW_TILE) == 0u && (entry.flags & FTQ_FLAG_ROT_OUT_128) != 0u) {
+                    any_rot_out_non_tile = true;
+                }
+                w_mats.push_back(std::move(entry));
+            }
+        }
+
+        const bool aligned_ok = ((bid_src1.offs & 3u) == 0u) && ((bid_dst.offs & 3u) == 0u);
+        if (!any_rot_out_non_tile && aligned_ok && ne10 <= UINT32_MAX) {
+            lock.unlock();
+
+            const uint64_t ids_span = (uint64_t) ne10 * sizeof(int32_t);
+            const uint64_t dst_span = (uint64_t) (ne10 - 1) * op->nb[1] + (uint64_t) K * sizeof(float);
+            id<MTLBuffer> buf1 = (__bridge id<MTLBuffer>) bid_src1.metal;
+            id<MTLBuffer> bufd = (__bridge id<MTLBuffer>) bid_dst.metal;
+
+            for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                const int64_t i03 = i12 / r3;
+                for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                    const int64_t i02 = i11 / r2;
+                    const size_t off1 = bid_src1.offs + (size_t) i11 * src1->nb[1] + (size_t) i12 * src1->nb[2];
+                    const size_t offd = bid_dst.offs  + (size_t) i11 * op->nb[2]   + (size_t) i12 * op->nb[3];
+
+                    ftq_get_rows_op gop;
+                    ftq_get_rows_op_init(&gop);
+                    gop.row_ids              = ftq_buf_mtl((__bridge void *) buf1, (uint64_t) off1, ids_span);
+                    gop.n_rows               = (uint32_t) ne10;
+                    gop.dst                  = ftq_buf_mtl((__bridge void *) bufd, (uint64_t) offd, dst_span);
+                    gop.dst_row_stride_bytes = (uint64_t) op->nb[1];
+                    gop.dst_dtype            = FTQ_DTYPE_F32;
+                    gop.flags                = FTQ_GET_ROWS_DEFAULT;
+
+                    ggml_metal_ftq_check(
+                        ftq_get_rows(st->ctx, &cmd_mtl, w_mats[(size_t) (i03 * ne02 + i02)].weight.get(), &gop),
+                        "ftq_get_rows");
+                }
+            }
+            return true;
+        }
+
+        // Fallback: decode to F32 scratch buffer and let ggml Metal gather rows.
+        const size_t mat_bytes = (size_t) K * (size_t) N * sizeof(float);
+        GGML_ASSERT(n_mats > 0 && mat_bytes <= SIZE_MAX / (size_t) n_mats);
+        id<MTLBuffer> sw = ggml_metal_ftq_checkout_scratch(st, cmd, mat_bytes * (size_t) n_mats);
+        lock.unlock();
+
+        for (int64_t im = 0; im < n_mats; ++im) {
+            ftq_decode_op dop;
+            ftq_decode_op_init(&dop);
+            dop.tile_row_begin       = 0u;
+            dop.tile_row_end         = 0u;
+            dop.dst_dtype            = FTQ_DTYPE_F32;
+            dop.domain               = FTQ_DOMAIN_LOGICAL;
+            dop.flags                = FTQ_DECODE_DEFAULT;
+            dop.dst                  = ftq_buf_mtl((__bridge void *) sw, (uint64_t) im * (uint64_t) mat_bytes, (uint64_t) mat_bytes);
+            dop.dst_row_stride_bytes = (uint64_t) K * sizeof(float);
+
+            ggml_metal_ftq_check(
+                ftq_decode(st->ctx, &cmd_mtl, w_mats[(size_t) im].weight.get(), &dop),
+                "ftq_decode(get_rows_f32)");
+        }
+
+        bid_w32->metal = (__bridge void *) sw;
+        bid_w32->offs  = 0;
+        return false;
+    }
 }
 
 bool ggml_metal_ftq_encode(
@@ -1491,7 +1635,7 @@ static bool ggml_metal_ftq_fused_mm_ok(const ggml_tensor * mm, bool full) {
         return false;
     }
     if (src1->ne[0] != K || src1->ne[3] != 1 ||
-        src1->nb[1] < (size_t) K * sizeof(float) || (src1->nb[1] % sizeof(float)) == 0 ||
+        src1->nb[1] < (size_t) K * sizeof(float) || (src1->nb[1] % sizeof(float)) != 0 ||
         src1->nb[2] < (size_t) n_x_slots * src1->nb[1] || (src1->nb[2] % sizeof(float)) != 0) {
         return false;
     }

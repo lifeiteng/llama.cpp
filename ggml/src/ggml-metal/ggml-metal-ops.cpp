@@ -1273,17 +1273,49 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
-    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
-    GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
+#ifdef GGML_USE_FTQ
+    ggml_tensor w32_storage;
+    const ggml_tensor * src0_use = op->src[0];
+    if (op->src[0]->type == GGML_TYPE_FTQ) {
+        ggml_metal_buffer_id bid_w32 = { nullptr, 0 };
+        const bool done = ggml_metal_ftq_encode_get_rows(
+                ctx->dev, ctx->cmd_buf, ctx->enc, ctx->use_concurrency, op,
+                ggml_metal_get_buffer_id(op->src[0]),
+                ggml_metal_get_buffer_id(op->src[1]),
+                ggml_metal_get_buffer_id(op),
+                &bid_w32);
+        if (done) {
+            return 1;
+        }
+        if (ctx->use_concurrency) {
+            ggml_metal_op_concurrency_reset(ctx);
+            enc = ctx->enc;
+        }
+        w32_storage = *op->src[0];
+        w32_storage.type  = GGML_TYPE_F32;
+        w32_storage.nb[0] = sizeof(float);
+        w32_storage.nb[1] = w32_storage.nb[0] * (size_t) w32_storage.ne[0];
+        w32_storage.nb[2] = w32_storage.nb[1] * (size_t) w32_storage.ne[1];
+        w32_storage.nb[3] = w32_storage.nb[2] * (size_t) w32_storage.ne[2];
+        g_ftq_w16_tensor = &w32_storage;
+        g_ftq_w16_bid    = bid_w32;
+        src0_use = &w32_storage;
+    }
+#else
+    const ggml_tensor * src0_use = op->src[0];
+#endif
+
+    GGML_TENSOR_LOCALS( int32_t, ne0, src0_use,   ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb0, src0_use,   nb);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    auto pipeline = ggml_metal_library_get_pipeline_get_rows(lib, op->src[0]->type);
+    auto pipeline = ggml_metal_library_get_pipeline_get_rows(lib, src0_use->type);
 
     ggml_metal_kargs_get_rows args = {
-        /*.ne00t =*/ ggml_is_quantized(op->src[0]->type) ? ne00/16 : ne00,
+        /*.ne00t =*/ ggml_is_quantized(src0_use->type) ? ne00/16 : ne00,
         /*.ne00  =*/ ne00,
         /*.nb01  =*/ nb01,
         /*.nb02  =*/ nb02,
@@ -1303,11 +1335,17 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(src0_use),   1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, nw0*ne10, ne11, ne12, nth, 1, 1);
+
+#ifdef GGML_USE_FTQ
+    if (op->src[0]->type == GGML_TYPE_FTQ) {
+        g_ftq_w16_tensor = nullptr;
+    }
+#endif
 
     return 1;
 }
