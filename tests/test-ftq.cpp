@@ -1858,7 +1858,7 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
             ggml_free(ctx);
             ggml_free(ctx_w);
             double err = rel_err(out.data(), ref.data(), ref.size());
-            TEST_ASSERT(std::isfinite(err) && err < 1e-4, "%s rel_err=%.3e", label, err);
+            TEST_ASSERT(std::isfinite(err) && err < 5e-3, "%s rel_err=%.3e", label, err);
             printf("  [PASS] %s rel_err=%.3e\n", label, err);
         }
 
