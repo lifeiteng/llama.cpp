@@ -724,9 +724,10 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     cudaStream_t stream = ctx.stream();
 
     const size_t src1_row_bytes = ggml_row_size(src1->type, ne10);
-    const bool src1_stride_mult = (nb11 > 0) && (nb12 % nb11 == 0) &&
+    const bool src1_single_slot = (ne11 == 1);
+    const bool src1_stride_mult = !src1_single_slot && (nb11 > 0) && (nb12 % nb11 == 0) &&
         ((nb12 / nb11) <= (size_t) (INT32_MAX / std::max<int64_t>(1, ne12)));
-    const int64_t r12 = src1_stride_mult ? (int64_t) (nb12 / nb11) : ne11;
+    const int64_t r12 = src1_single_slot ? 1 : (src1_stride_mult ? (int64_t) (nb12 / nb11) : ne11);
 
     const ggml_type type_src1_sorted = (src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc))
         || ggml_is_quantized(src0->type) || ggml_needs_scale(src0->type) ? GGML_TYPE_F32 : src0->type;
@@ -736,6 +737,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const int64_t n_expert_used = ids->ne[0];
     const int64_t ne_get_rows = ne12 * n_expert_used;
+    GGML_ASSERT(ne12 <= INT32_MAX && ne_get_rows <= INT32_MAX);
 
     std::vector<int32_t> ids_buf_host(2*ne_get_rows);
     int32_t * ids_to_sorted_host   = ids_buf_host.data() + 0*ne_get_rows;
@@ -797,7 +799,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // only the slots that are not skipped have a sorted row
     ggml_cuda_pool_alloc<char> src1_packed(ctx.pool());
     if (ne_sorted > 0) {
-        if (src1_stride_mult) {
+        if (src1_single_slot) {
+            get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
+                ne10, nb12, nb12, nb13,
+                ne_sorted, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
+                ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, stream);
+        } else if (src1_stride_mult) {
             get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
                 ne10, nb11, nb12, nb13,
                 ne_sorted, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
@@ -805,15 +812,14 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         } else {
             src1_packed.alloc((size_t) ne12 * (size_t) ne11 * src1_row_bytes);
             for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                CUDA_CHECK(cudaMemcpy2DAsync(
-                    src1_packed.ptr + (size_t) i12 * (size_t) ne11 * src1_row_bytes,
-                    src1_row_bytes,
-                    (const char *) src1->data + (size_t) i12 * nb12,
-                    nb11,
-                    src1_row_bytes,
-                    (size_t) ne11,
-                    cudaMemcpyDeviceToDevice,
-                    stream));
+                for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        src1_packed.ptr + ((size_t) i12 * (size_t) ne11 + (size_t) i11) * src1_row_bytes,
+                        (const char *) src1->data + (size_t) i12 * nb12 + (size_t) i11 * nb11,
+                        src1_row_bytes,
+                        cudaMemcpyDeviceToDevice,
+                        stream));
+                }
             }
             get_rows_cuda(src1_packed.ptr, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
                 ne10, src1_row_bytes, (size_t) ne11 * src1_row_bytes, (size_t) ne12 * (size_t) ne11 * src1_row_bytes,

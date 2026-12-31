@@ -148,6 +148,23 @@ static ggml_cuda_ftq_state::cached_tensor ggml_cuda_ftq_get_tensor(
     return entry;
 }
 
+static bool ggml_cuda_ftq_tensor_aligned_4(const ggml_tensor * t) {
+    if (!t) {
+        return false;
+    }
+    size_t off_sum = 0;
+    for (const ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
+        off_sum += cur->view_offs;
+    }
+    if ((off_sum & 3u) != 0u) {
+        return false;
+    }
+    if (t->data != nullptr && ((uintptr_t) t->data & 3u) != 0u) {
+        return false;
+    }
+    return true;
+}
+
 bool ggml_cuda_ftq_supports_op(const ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
@@ -189,6 +206,10 @@ bool ggml_cuda_ftq_supports_op(const ggml_tensor * op) {
         return false;
     }
 
+    if (!ggml_cuda_ftq_tensor_aligned_4(src1) || !ggml_cuda_ftq_tensor_aligned_4(op)) {
+        return false;
+    }
+
     if (ggml_get_src_scale(op, 0) != nullptr || ggml_get_src_scale(op, 1) != nullptr) {
         return false;
     }
@@ -198,9 +219,23 @@ bool ggml_cuda_ftq_supports_op(const ggml_tensor * op) {
         return false;
     }
 
+    if (op->op == GGML_OP_MUL_MAT) {
+        if ((src1->ne[1] > 1 && (src1->nb[1] & 3u) != 0u) ||
+            (src1->ne[2] > 1 && (src1->nb[2] & 3u) != 0u) ||
+            (src1->ne[3] > 1 && (src1->nb[3] & 3u) != 0u) ||
+            (op->ne[1] > 1 && (op->nb[1] & 3u) != 0u) ||
+            (op->ne[2] > 1 && (op->nb[2] & 3u) != 0u) ||
+            (op->ne[3] > 1 && (op->nb[3] & 3u) != 0u)) {
+            return false;
+        }
+    }
+
     if (op->op == GGML_OP_MUL_MAT_ID) {
         const ggml_tensor * ids = op->src[2];
         if (!ids || ids->type != GGML_TYPE_I32 || src0->ne[3] != 1) {
+            return false;
+        }
+        if (!ggml_cuda_ftq_tensor_aligned_4(ids)) {
             return false;
         }
     }
@@ -477,6 +512,7 @@ bool ggml_cuda_ftq_mul_mat_vec(ggml_backend_cuda_context & ctx, const ggml_tenso
     if (M < 1 || M > max_batch ||
         src0->ne[2] != 1 || src0->ne[3] != 1 ||
         src1->ne[2] != 1 || src1->ne[3] != 1 ||
+        !ggml_cuda_ftq_tensor_aligned_4(src1) || !ggml_cuda_ftq_tensor_aligned_4(dst) ||
         src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) ||
         (M > 1 && (src1->nb[1] < (size_t) K * sizeof(float) || (src1->nb[1] % sizeof(float)) != 0 ||
                    dst->nb[1] < (size_t) N * sizeof(float) || (dst->nb[1] % sizeof(float)) != 0))) {

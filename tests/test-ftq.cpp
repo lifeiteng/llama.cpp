@@ -1377,12 +1377,16 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
         printf("  [PASS] %s rel_err=%.3e\n", label, err);
     }
 
-    // B8 regression: padded-stride src1 ROW_TILE MUL_MAT_ID with strict GGML_PREC_F32.
-    for (int pad_mode = 0; pad_mode < 2; ++pad_mode) {
+    // B8/H6 regression: padded-stride src1 ROW_TILE MUL_MAT_ID with strict GGML_PREC_F32.
+    const bool is_cuda = std::strstr(br.name, "CUDA") != nullptr;
+    for (int pad_mode = 0; pad_mode < (is_cuda ? 4 : 2); ++pad_mode) {
         const int64_t n_exp = 4, top_k = 2, n_tokens = 16;
-        const size_t nb11 = (size_t) K * sizeof(float);
-        const size_t nb12 = (pad_mode == 0) ? (2u * nb11) : (nb11 + 16u);
-        const char * tag  = (pad_mode == 0) ? "rowtile_mmid_pad" : "rowtile_mmid_pad16";
+        const size_t row_bytes = (size_t) K * sizeof(float);
+        const size_t nb11 = (pad_mode == 2) ? 12u : (pad_mode == 3) ? 0u : row_bytes;
+        const size_t nb12 = (pad_mode == 0) ? (2u * row_bytes) : (row_bytes + 16u);
+        const char * tag  = (pad_mode == 0) ? "rowtile_mmid_pad" :
+                            (pad_mode == 1) ? "rowtile_mmid_pad16" :
+                            (pad_mode == 2) ? "rowtile_mmid_nb11_12" : "rowtile_mmid_nb11_0";
         ftq_case rc;
         rc.name    = tag;
         rc.K       = K;
@@ -1398,7 +1402,7 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
         std::vector<float> x_tok((size_t) K);
         for (int64_t tok = 0; tok < n_tokens; ++tok) {
             fill_rand(x_tok, rng);
-            std::memcpy(x_raw.data() + (size_t) tok * x_stride_f, x_tok.data(), nb11);
+            std::memcpy(x_raw.data() + (size_t) tok * x_stride_f, x_tok.data(), row_bytes);
         }
         std::vector<int32_t> ids((size_t) top_k * n_tokens);
         for (int64_t tok = 0; tok < n_tokens; ++tok) {
@@ -1562,8 +1566,8 @@ static bool test_gpu_f32_rowtile_prec_contract(const backend_run & br) {
     return true;
 }
 
-static bool test_vk_unaligned_mm_rejected(const backend_run & br, const ftq_case & dense_c, const ftq_case & moe_c) {
-    if (std::strncmp(br.name, "Vulkan", 6) != 0) {
+static bool test_gpu_unaligned_mm_rejected(const backend_run & br, const ftq_case & dense_c, const ftq_case & moe_c) {
+    if (std::strncmp(br.name, "Vulkan", 6) != 0 && std::strstr(br.name, "CUDA") == nullptr) {
         return true;
     }
     ggml_init_params ip = { ggml_tensor_overhead() * 24 + ggml_graph_overhead(), nullptr, true };
@@ -6041,7 +6045,6 @@ int main(int argc, char ** argv) {
             ok = ok && test_vk_unaligned_src1_prefill(br, pool);
             ok = ok && test_vk_rotout_get_rows_large(br, cpu_be, pool);
             ok = ok && test_vk_transposed_ids_moe(br, cpu_be, cases[5]);
-            ok = ok && test_vk_unaligned_mm_rejected(br, cases[1], cases[5]);
             ok = ok && test_vk_large_moe_batch(br, cases[8]);
             ok = ok && test_vk_prefill_modes_and_scratch(br, pool);
         }
@@ -6050,6 +6053,7 @@ int main(int argc, char ** argv) {
             ok = ok && test_gpu_row_tile_dense_and_moe(br, row_tile_8bpw_case, row_tile_5p5bpw_rotin_case);
             ok = ok && test_gpu_f32_prec_contract(br, cases[1]);
             ok = ok && test_gpu_f32_rowtile_prec_contract(br);
+            ok = ok && test_gpu_unaligned_mm_rejected(br, cases[1], cases[5]);
             bool w8a8_hw_ok = false;
             ok = ok && test_mul_mat_prec_contract(br, cases[1], &w8a8_hw_ok);
             ok = ok && test_ftq_packed_glu_prefill_contract(br, cases[11], w8a8_hw_ok);
