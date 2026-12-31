@@ -193,14 +193,18 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     } else {
         src0_alloc.alloc(ggml_nelements(src0));
 
-        if (ggml_is_contiguously_allocated(src0)) {
+        const size_t src0_bs = ggml_blck_size(src0->type);
+        const bool src0_can_linear = ggml_is_contiguously_allocated(src0) &&
+            (ne01 == 1 || (s01 * (int64_t) src0_bs >= ne00 && (nb01 % src0_ts) == 0)) &&
+            (ne02 == 1 || (nb02 % src0_ts) == 0) &&
+            (ne03 == 1 || (nb03 % src0_ts) == 0);
+        if (src0_can_linear || traits::convert_nc(src0->type) == nullptr) {
             const auto convert_func = traits::convert(src0->type);
             GGML_ASSERT(convert_func != nullptr);
             convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
-            const size_t src0_bs = ggml_blck_size(src0->type);
-            s01 *= src0_bs;
-            s02 *= src0_bs;
-            s03 *= src0_bs;
+            s01 = (ne01 == 1) ? ne00 : s01 * (int64_t) src0_bs;
+            s02 = (ne02 == 1) ? ne01 * s01 : s02 * (int64_t) src0_bs;
+            s03 = (ne03 == 1) ? ne02 * s02 : s03 * (int64_t) src0_bs;
         } else {
             const auto convert_func = traits::convert_nc(src0->type);
             GGML_ASSERT(convert_func != nullptr);
@@ -228,14 +232,18 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     } else {
         src1_alloc.alloc(ggml_nelements(src1));
 
-        if (ggml_is_contiguously_allocated(src1)) {
+        const size_t src1_bs = ggml_blck_size(src1->type);
+        const bool src1_can_linear = ggml_is_contiguously_allocated(src1) &&
+            (ne11 == 1 || (s11 * (int64_t) src1_bs >= ne10 && (nb11 % src1_ts) == 0)) &&
+            (ne12 == 1 || (nb12 % src1_ts) == 0) &&
+            (ne13 == 1 || (nb13 % src1_ts) == 0);
+        if (src1_can_linear || traits::convert_nc(src1->type) == nullptr) {
             const auto convert_func = traits::convert(src1->type);
             GGML_ASSERT(convert_func != nullptr);
             convert_func(src1->data, src1_alloc.get(), ggml_nelements(src1), main_stream);
-            const size_t src1_bs = ggml_blck_size(src1->type);
-            s11 *= src1_bs;
-            s12 *= src1_bs;
-            s13 *= src1_bs;
+            s11 = (ne11 == 1) ? ne10 : s11 * (int64_t) src1_bs;
+            s12 = (ne12 == 1) ? ne11 * s11 : s12 * (int64_t) src1_bs;
+            s13 = (ne13 == 1) ? ne12 * s12 : s13 * (int64_t) src1_bs;
         } else {
             const auto convert_func = traits::convert_nc(src1->type);
             GGML_ASSERT(convert_func != nullptr);
