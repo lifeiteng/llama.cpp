@@ -502,6 +502,22 @@ static bool ggml_cuda_mmf_allowed_for_prec(const ggml_tensor * src0, const ggml_
         (ggml_prec_get_acc(dst) == GGML_PREC_F32 || ggml_prec_get_src(dst, 1) == GGML_PREC_F32));
 }
 
+static bool ggml_cuda_mmvf_src1_aligned(const ggml_tensor * src1) {
+    const size_t align = 2 * ggml_type_size(src1->type);
+    if ((src1->ne[1] > 1 && (src1->nb[1] % align) != 0) ||
+        (src1->ne[2] > 1 && (src1->nb[2] % align) != 0) ||
+        (src1->ne[3] > 1 && (src1->nb[3] % align) != 0)) {
+        return false;
+    }
+    if ((src1->view_offs % align) != 0) {
+        return false;
+    }
+    if (src1->data != nullptr && ((uintptr_t) src1->data % align) != 0) {
+        return false;
+    }
+    return true;
+}
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -555,7 +571,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
 
-    if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {
+    if (!use_mmq_few && ggml_cuda_mmvf_src1_aligned(src1) && ggml_cuda_should_use_mmvf(src0, src1, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
@@ -565,6 +581,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ne01 == 1 && ne11 > MMVF_MAX_BATCH_SIZE && ne2 == 1 && ne3 == 1
             && src0->type == GGML_TYPE_F32
             && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)
+            && ggml_cuda_mmvf_src1_aligned(src0)
             && ggml_cuda_should_use_mmvf(src1, src0, dst->type, cc, warp_size, /*ne11 =*/ 1, /*mul_mat_id =*/ false)) {
         ggml_tensor dst_vec = *dst;
         dst_vec.ne[0] = ne11;
@@ -631,7 +648,7 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
             if (dst->ne[2] <= ggml_cuda_mmvq_get_mmid_max_batch(src0->type, cc)) {
                 return false;
             }
-        } else if (ggml_cuda_should_use_mmvf(src0, src1, dst->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
+        } else if (ggml_cuda_mmvf_src1_aligned(src1) && ggml_cuda_should_use_mmvf(src0, src1, dst->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true)) {
             return false;
         }
     }
@@ -689,7 +706,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
                     return fold;
                 }
-            } else if (ggml_cuda_should_use_mmvf(src0, src1, dst->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
+            } else if (ggml_cuda_mmvf_src1_aligned(src1) && ggml_cuda_should_use_mmvf(src0, src1, dst->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
                 ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                 return false;
             }
@@ -736,8 +753,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const size_t ts_dst_sorted  = ggml_type_size(type_dst_sorted);
 
     const int64_t n_expert_used = ids->ne[0];
+    GGML_ASSERT(n_expert_used > 0 && ne12 <= INT32_MAX && ne12 <= INT32_MAX / n_expert_used);
     const int64_t ne_get_rows = ne12 * n_expert_used;
-    GGML_ASSERT(ne12 <= INT32_MAX && ne_get_rows <= INT32_MAX);
 
     std::vector<int32_t> ids_buf_host(2*ne_get_rows);
     int32_t * ids_to_sorted_host   = ids_buf_host.data() + 0*ne_get_rows;

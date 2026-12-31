@@ -238,6 +238,18 @@ bool ggml_cuda_ftq_supports_op(const ggml_tensor * op) {
         if (!ggml_cuda_ftq_tensor_aligned_4(ids)) {
             return false;
         }
+        if ((src1->ne[1] > 1 && (src1->nb[1] & 3u) != 0u) ||
+            (src1->ne[2] > 1 && (src1->nb[2] & 3u) != 0u) ||
+            (src1->ne[3] > 1 && (src1->nb[3] & 3u) != 0u) ||
+            (op->ne[1] > 1 && (op->nb[1] & 3u) != 0u) ||
+            (op->ne[2] > 1 && (op->nb[2] & 3u) != 0u) ||
+            (op->ne[3] > 1 && (op->nb[3] & 3u) != 0u) ||
+            (ids->ne[0] > 1 && (ids->nb[0] & 3u) != 0u) ||
+            (ids->ne[1] > 1 && (ids->nb[1] & 3u) != 0u) ||
+            (ids->ne[2] > 1 && (ids->nb[2] & 3u) != 0u) ||
+            (ids->ne[3] > 1 && (ids->nb[3] & 3u) != 0u)) {
+            return false;
+        }
     }
 
     return true;
