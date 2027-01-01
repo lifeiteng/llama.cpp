@@ -15,6 +15,7 @@ AI-generated code is allowed. The user is 100% responsible for every line, howev
   - GPU epilogue/MoE fusions (Metal, CUDA, Vulkan): every `FTQ_GLU_*` op (including `FTQ_GLU_SITU`), `MM+ADD`, `MM_ID+ADD_ID`, `DUAL_GLU` (with interior-bias alias guard), `PACKED_GLU`, `EXT_UP_GLU`, and `MOE_WEIGHTED_REDUCE` (including interleaved `VIEW`+`ADD` DFS orders).
 - Run `python3 ../FTQ/tests/check_llama_parity.py .` alongside `python3 ../FTQ/tests/check_hot_paths.py .`; both must exit 0.
 - `tests/test-ftq.cpp` must assert zero GPU `[SKIP]` results for `GET_ROWS`, verify `GGML_PREC_F32` accuracy across small/medium/large batch sizes (`B=1/40/160`), and assert `fused=1` on supported GPU fusion cases. Never count a skipped device or silent `fused=0` fallback as passing.
+- Temporary ablation macros and environment switches: temporary compile-time macros or runtime environment variables may be used during development and single-factor A/B benchmarking, but once the optimal configuration is confirmed, remove unnecessary temporary switches and superseded fallback branches before final delivery. Keep only the proven optimal path (using online capability detection with automatic fallback for hardware differences, and existing backend fusion controls or struct parameters for tests) so code complexity does not grow.
 - `CLAUDE.md` is a symlink to `AGENTS.md`. Update only `AGENTS.md`.
 
 ### Upstream release tracking
