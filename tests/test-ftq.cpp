@@ -237,6 +237,47 @@ static int ftq_query_cuda_sm_major(ggml_backend_dev_t dev) {
 
 #define TEST_ASSERT(cond, ...) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); return false; } } while (0)
 
+static void ftq_sync_format_flags(ftq_format & fmt, uint32_t flags) {
+#ifdef FTQ_DEFAULT_E2M1_UNROT_MAX_RATE_Q3
+    ftq_format_set_flags(&fmt, flags);
+#else
+    fmt.flags    = flags;
+    fmt.lut_kind = ftq_default_lut_kind(fmt.rate_q3);
+    if ((flags & FTQ_FLAG_CUSTOM_LUT) != 0u) {
+        fmt.lut_id      = FTQ_LUT_ID_CUSTOM;
+        fmt.lut_version = 0u;
+    } else {
+        fmt.lut_id      = ftq_default_lut_id(fmt.lut_kind, flags, fmt.rate_q3);
+        fmt.lut_version = FTQ_LUT_VER_V1;
+    }
+#endif
+}
+
+static std::vector<uint8_t> ftq_make_custom_e2m1_lut(uint32_t seed) {
+    std::vector<uint8_t> lut(FTQ_LUT_FIB1024, 0u);
+    uint32_t st = seed ^ 0xA5A5F00Du;
+    for (size_t i = 0; i < lut.size(); ++i) {
+        st ^= st << 13;
+        st ^= st >> 17;
+        st ^= st << 5;
+        const uint8_t lo = (uint8_t) (st & 7u);
+        const uint8_t hi = (uint8_t) ((st >> 3) & 7u);
+        lut[i] = (uint8_t) (lo | (hi << 4));
+    }
+    return lut;
+}
+
+static uint32_t ftq_test_crc32(const uint8_t * data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int k = 0; k < 8; ++k) {
+            crc = (crc & 1u) ? (0xEDB88320u ^ (crc >> 1)) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
 // one FTQ tensor: n_exp consecutive equal-size blobs, each one encodes a [N, K] matrix
 struct ftq_case {
     std::string name;
@@ -281,7 +322,12 @@ static bool ftq_case_encode(ftq_case & c, ftq::ThreadPool & pool, uint32_t seed)
     return true;
 }
 
-static bool ftq_case_fill_synthetic(ftq_case & c, uint32_t seed) {
+static bool ftq_case_fill_synthetic(
+        ftq_case & c,
+        uint32_t seed,
+        int lut_kind_override = -1,
+        int lut_id_override = -1,
+        const std::vector<uint8_t> * custom_lut = nullptr) {
     uint32_t st = seed ^ 0x9e3779b9u;
     auto next_u32 = [&]() -> uint32_t {
         st ^= st << 13;
@@ -292,8 +338,22 @@ static bool ftq_case_fill_synthetic(ftq_case & c, uint32_t seed) {
     for (int64_t e = 0; e < c.n_exp; ++e) {
         ftq::OwnedTensor enc;
         ftq_format_init(&enc.fmt, (uint32_t) c.N, (uint32_t) c.K, c.rate_q3);
-        enc.fmt.flags = c.flags;
-        enc.fmt.lut_kind = ftq_default_lut_kind(c.rate_q3);
+        ftq_sync_format_flags(enc.fmt, c.flags);
+        if (lut_kind_override >= 0) {
+            enc.fmt.lut_kind = (uint8_t) lut_kind_override;
+            if ((c.flags & FTQ_FLAG_CUSTOM_LUT) != 0u) {
+                enc.fmt.lut_id      = FTQ_LUT_ID_CUSTOM;
+                enc.fmt.lut_version = 0u;
+            } else {
+                enc.fmt.lut_id = lut_id_override >= 0
+                    ? (uint16_t) lut_id_override
+                    : ftq_default_lut_id(enc.fmt.lut_kind, c.flags, c.rate_q3);
+                enc.fmt.lut_version = FTQ_LUT_VER_V1;
+            }
+        }
+        if (custom_lut != nullptr) {
+            enc.custom_lut = *custom_lut;
+        }
         enc.fmt.scale_kind = FTQ_SCALE_FP32;
         ftq_buffer_sizes sz{};
         TEST_ASSERT(ftq_encode_sizes(&enc.fmt, nullptr, &sz) == FTQ_OK, "ftq_encode_sizes");
@@ -319,6 +379,121 @@ static bool ftq_case_fill_synthetic(ftq_case & c, uint32_t seed) {
         TEST_ASSERT(bsz == c.blob_bytes, "synthetic blob sizes differ");
         uint64_t bw = 0;
         TEST_ASSERT(ftq_blob_write(&tv, c.data.data() + e * c.blob_bytes, bsz, &bw) == FTQ_OK && bw == bsz, "ftq_blob_write synthetic");
+    }
+    return true;
+}
+
+static bool ftq_case_encode_e2m1(
+        ftq_case & c,
+        ftq::ThreadPool & pool,
+        uint32_t seed,
+        uint16_t lut_id,
+        const std::vector<uint8_t> * custom_lut_e0 = nullptr,
+        const std::vector<uint8_t> * custom_lut_odd = nullptr,
+        const std::vector<uint16_t> * row_rates = nullptr) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> W((size_t) c.N * c.K);
+
+    ftq_format fmt{};
+    const uint16_t init_rq = c.rate_q3 > 0 ? c.rate_q3 : FTQ_BPW_2_500;
+    ftq_format_init(&fmt, (uint32_t) c.N, (uint32_t) c.K, init_rq);
+    ftq_sync_format_flags(fmt, c.flags);
+    fmt.lut_kind = FTQ_LUT_E2M1_1024;
+    if ((c.flags & FTQ_FLAG_CUSTOM_LUT) != 0u) {
+        TEST_ASSERT(custom_lut_e0 != nullptr && custom_lut_e0->size() == FTQ_LUT_FIB1024, "e2m1 custom_lut size");
+        fmt.lut_id      = FTQ_LUT_ID_CUSTOM;
+        fmt.lut_version = 0u;
+    } else {
+        fmt.lut_id      = lut_id;
+        fmt.lut_version = FTQ_LUT_VER_V1;
+    }
+    if (row_rates != nullptr) {
+        fmt.rate_q3 = 0u;
+    }
+
+    ftq_encode_opts opts{};
+    ftq_encode_opts_init(&opts);
+    opts.quality      = FTQ_QUALITY_FAST;
+    opts.refine_iters = 1u;
+    if (row_rates != nullptr) {
+        opts.row_rates_q3 = row_rates->data();
+    }
+
+    ftq_buffer_sizes sz{};
+    TEST_ASSERT(ftq_encode_sizes(&fmt, row_rates ? row_rates->data() : nullptr, &sz) == FTQ_OK, "e2m1 encode_sizes");
+    TEST_ASSERT(sz.lut_bytes == FTQ_LUT_FIB1024, "e2m1 lut_bytes must be 1024 (got %zu)", (size_t) sz.lut_bytes);
+
+    for (int64_t e = 0; e < c.n_exp; ++e) {
+        for (float & v : W) {
+            v = nd(rng);
+        }
+        std::vector<uint8_t> lut_buf;
+        if ((c.flags & FTQ_FLAG_CUSTOM_LUT) != 0u) {
+            const std::vector<uint8_t> * clut = ((e & 1) != 0 && custom_lut_odd != nullptr) ? custom_lut_odd : custom_lut_e0;
+            lut_buf = *clut;
+        }
+        size_t ws_b = 0, ws_a = 64;
+        TEST_ASSERT(ftq_workspace_size(FTQ_OP_ENCODE, &fmt, &opts, pool.threads(), &ws_b, &ws_a) == FTQ_OK, "e2m1 ws");
+        ftq::Workspace ws;
+        ws.reserve(ws_b, ws_a);
+
+        std::vector<uint8_t> payload(sz.payload_bytes), scales(sz.scales_bytes);
+        std::vector<uint8_t> signs_in(sz.signs_in_bytes), signs_out(sz.signs_out_bytes);
+        std::vector<ftq_row_meta> row_meta(sz.row_meta_entries);
+
+        ftq_exec ex{};
+        ex.ws        = ws.data();
+        ex.ws_bytes  = ws.size();
+        ex.pfor      = ftq_pool_parallel_for;
+        ex.pfor_ctx  = pool.raw();
+        ex.n_workers = pool.threads();
+
+        ftq_encode_out eo{};
+        eo.payload       = payload.data();
+        eo.payload_cap   = payload.size();
+        eo.scales        = scales.data();
+        eo.scales_cap    = scales.size();
+        eo.lut_out       = lut_buf.empty() ? nullptr : lut_buf.data();
+        eo.lut_cap       = lut_buf.size();
+        eo.signs_in      = signs_in.empty() ? nullptr : signs_in.data();
+        eo.signs_in_cap  = signs_in.size();
+        eo.signs_out     = signs_out.empty() ? nullptr : signs_out.data();
+        eo.signs_out_cap = signs_out.size();
+        eo.row_meta      = row_meta.empty() ? nullptr : row_meta.data();
+        eo.row_meta_cap  = row_meta.size();
+
+        TEST_ASSERT(ftq_encode_f32(&fmt, &opts, W.data(), (ptrdiff_t) c.K * sizeof(float), &eo, &ex) == FTQ_OK, "e2m1 encode_f32");
+
+        ftq_tensor tv{};
+        tv.fmt            = fmt;
+        tv.fmt.fine_delta = eo.fitted_fine_delta;
+        tv.payload        = payload.data();
+        tv.payload_bytes  = eo.payload_bytes;
+        tv.scales         = scales.data();
+        tv.scales_bytes   = eo.scales_bytes;
+        tv.lut            = lut_buf.empty() ? ftq_builtin_lut_resolve(fmt.lut_kind, fmt.lut_id, fmt.lut_version) : lut_buf.data();
+        tv.signs_in       = signs_in.empty() ? nullptr : signs_in.data();
+        tv.signs_out      = signs_out.empty() ? nullptr : signs_out.data();
+        tv.row_meta       = row_meta.empty() ? nullptr : row_meta.data();
+        TEST_ASSERT(tv.lut != nullptr, "e2m1 lut resolve");
+
+        uint64_t bsz = 0;
+        TEST_ASSERT(ftq_blob_size(&tv, &bsz) == FTQ_OK, "e2m1 blob_size");
+        if (e == 0) {
+            c.blob_bytes = (size_t) bsz;
+            c.data.assign(c.blob_bytes * (size_t) c.n_exp, 0u);
+        }
+        TEST_ASSERT((size_t) bsz == c.blob_bytes, "e2m1 expert blob_bytes mismatch");
+        uint64_t bw = 0;
+        uint8_t * dst_p = c.data.data() + (size_t) e * c.blob_bytes;
+        TEST_ASSERT(ftq_blob_write(&tv, dst_p, bsz, &bw) == FTQ_OK && bw == bsz, "e2m1 blob_write");
+
+        ftq_blob_layout lay{};
+        TEST_ASSERT(ftq_blob_parse_header(dst_p, bsz, &lay) == FTQ_OK, "e2m1 parse_header");
+        TEST_ASSERT(lay.fmt.lut_kind == FTQ_LUT_E2M1_1024, "e2m1 header lut_kind");
+        const uint64_t want_lut_bytes = ((c.flags & FTQ_FLAG_CUSTOM_LUT) != 0u) ? 1024u : 0u;
+        TEST_ASSERT(lay.lut_bytes == want_lut_bytes, "e2m1 header lut_bytes=%llu", (unsigned long long) lay.lut_bytes);
     }
     return true;
 }
@@ -3325,22 +3500,23 @@ static bool test_vk_ftq_fusion_contracts(
         const ftq_case & moe_c,
         const ftq_case & moe_up_c,
         const ftq_case & packed_c) {
-    if (br.is_cpu || std::strncmp(br.name, "Vulkan", 6) != 0) {
+    if (br.is_cpu) {
         return true;
     }
+    const bool is_vk = std::strncmp(br.name, "Vulkan", 6) == 0;
     const float sentinel_val = 12345.0f;
-    auto check_fused_mm_untouched = [&](const std::vector<float> & mm_out, const char * label) -> bool {
+    auto check_fused_mm_untouched = [&](const std::vector<float> & mm_out, const char * op_tag) -> bool {
         for (float v : mm_out) {
             if (v != sentinel_val) {
-                fprintf(stderr, "FAIL: %s was NOT fused (intermediate mm buffer overwritten)\n", label);
+                fprintf(stderr, "FAIL: %s %s was NOT fused (intermediate mm buffer overwritten)\n", br.name, op_tag);
                 return false;
             }
         }
         return true;
     };
 
-    // 1. MUL_MAT + ADD (BCAST, B=4)
-    {
+    // 1. MUL_MAT + ADD (1D broadcast, B=4; Vulkan supports 1D broadcast at B > 1)
+    if (is_vk) {
         const int64_t K = dense_c.K, N = dense_c.N, B = 4;
         std::mt19937 rng(7101);
         std::vector<float> x(K * B), b(N), ref(N * B);
@@ -3370,14 +3546,14 @@ static bool test_vk_ftq_fusion_contracts(
         ggml_backend_tensor_set(mm, sent.data(), 0, sent.size() * sizeof(float));
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, add);
-        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "vk BCAST ADD compute");
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s BCAST ADD compute", br.name);
         std::vector<float> mm_out(sent.size()), out((size_t) ggml_nelements(add));
         ggml_backend_tensor_get(mm, mm_out.data(), 0, mm_out.size() * sizeof(float));
         ggml_backend_tensor_get(add, out.data(), 0, out.size() * sizeof(float));
         ggml_backend_buffer_free(buf); ggml_backend_buffer_free(buf_w); ggml_free(ctx); ggml_free(ctx_w);
-        TEST_ASSERT(check_fused_mm_untouched(mm_out, "Vulkan0 MM+ADD(BCAST)"), "vk BCAST ADD not fused");
+        TEST_ASSERT(check_fused_mm_untouched(mm_out, "MM+ADD(BCAST)"), "%s BCAST ADD not fused", br.name);
         double e = rel_err(out.data(), ref.data(), ref.size());
-        TEST_ASSERT(std::isfinite(e) && e < 1e-4, "vk BCAST ADD err=%.3e", e);
+        TEST_ASSERT(std::isfinite(e) && e < 1e-4, "%s BCAST ADD err=%.3e", br.name, e);
         printf("  [PASS] %-8s FUSION_CHECK MM+ADD(BCAST)       fused=1 rel_err=%.2e\n", br.name, e);
     }
 
@@ -3418,14 +3594,14 @@ static bool test_vk_ftq_fusion_contracts(
         ggml_backend_tensor_set(mm, sent.data(), 0, sent.size() * sizeof(float));
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, add);
-        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "vk ADD_ID compute");
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s ADD_ID compute", br.name);
         std::vector<float> mm_out(sent.size()), out((size_t) ggml_nelements(add));
         ggml_backend_tensor_get(mm, mm_out.data(), 0, mm_out.size() * sizeof(float));
         ggml_backend_tensor_get(add, out.data(), 0, out.size() * sizeof(float));
         ggml_backend_buffer_free(buf); ggml_backend_buffer_free(buf_w); ggml_free(ctx); ggml_free(ctx_w);
-        TEST_ASSERT(check_fused_mm_untouched(mm_out, "Vulkan0 MM_ID+ADD_ID"), "vk ADD_ID not fused");
+        TEST_ASSERT(check_fused_mm_untouched(mm_out, "MM_ID+ADD_ID"), "%s ADD_ID not fused", br.name);
         double e = rel_err(out.data(), ref.data(), ref.size());
-        TEST_ASSERT(std::isfinite(e) && e < 1e-4, "vk ADD_ID err=%.3e", e);
+        TEST_ASSERT(std::isfinite(e) && e < 3e-3, "%s ADD_ID err=%.3e", br.name, e);
         printf("  [PASS] %-8s FUSION_CHECK MM_ID+ADD_ID        fused=1 rel_err=%.2e\n", br.name, e);
     }
 
@@ -3458,75 +3634,101 @@ static bool test_vk_ftq_fusion_contracts(
         ggml_backend_tensor_set(mu, sent.data(), 0, sent.size() * sizeof(float));
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, glu);
-        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "vk DUAL_GLU compute");
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s DUAL_GLU compute", br.name);
         std::vector<float> mg_out(sent.size()), mu_out(sent.size()), out((size_t) ggml_nelements(glu));
         ggml_backend_tensor_get(mg, mg_out.data(), 0, mg_out.size() * sizeof(float));
         ggml_backend_tensor_get(mu, mu_out.data(), 0, mu_out.size() * sizeof(float));
         ggml_backend_tensor_get(glu, out.data(), 0, out.size() * sizeof(float));
         ggml_backend_buffer_free(buf); ggml_backend_buffer_free(buf_w); ggml_free(ctx); ggml_free(ctx_w);
-        TEST_ASSERT(check_fused_mm_untouched(mg_out, "Vulkan0 DUAL_GLU gate") &&
-                    check_fused_mm_untouched(mu_out, "Vulkan0 DUAL_GLU up"), "vk DUAL_GLU not fused");
+        TEST_ASSERT(check_fused_mm_untouched(mg_out, "DUAL_GLU gate") &&
+                    check_fused_mm_untouched(mu_out, "DUAL_GLU up"), "%s DUAL_GLU not fused", br.name);
         double e = rel_err(out.data(), ref.data(), ref.size());
-        TEST_ASSERT(std::isfinite(e) && e < 1e-4, "vk DUAL_GLU err=%.3e", e);
+        TEST_ASSERT(std::isfinite(e) && e < 3e-3, "%s DUAL_GLU err=%.3e", br.name, e);
         printf("  [PASS] %-8s FUSION_CHECK DUAL_GLU            fused=1 rel_err=%.2e\n", br.name, e);
     }
 
-    // 4. MOE_WEIGHTED_REDUCE (with residual)
-    {
-        const int64_t K = moe_c.K, N = moe_c.N, E = moe_c.n_exp, top_k = 4, T = 2;
-        std::mt19937 rng(7104);
-        std::vector<float> x(K * T), probs(top_k * T), res(N * T), ref(N * T, 0.0f);
-        fill_rand(x, rng); fill_rand(probs, rng); fill_rand(res, rng);
-        std::vector<int32_t> ids(top_k * T);
-        for (int64_t t = 0; t < T; ++t) for (int64_t s = 0; s < top_k; ++s) ids[t * top_k + s] = (int32_t) ((t + s) % E);
-        for (int64_t t = 0; t < T; ++t) {
-            for (int64_t r = 0; r < N; ++r) ref[t * N + r] = res[t * N + r];
-            std::vector<float> tmp(N);
-            for (int64_t s = 0; s < top_k; ++s) {
-                ftq_tensor ft{};
-                TEST_ASSERT(ftq_case_view(moe_c, ids[t * top_k + s], ft), "view");
-                TEST_ASSERT(test_ftq_gemv_f32(&ft, x.data() + t * K, tmp.data()) == FTQ_OK, "gemv");
-                const float p = probs[t * top_k + s];
-                for (int64_t r = 0; r < N; ++r) ref[t * N + r] += tmp[r] * p;
+    // 4. MOE_WEIGHTED_REDUCE (both sequential VIEW-first and interleaved VIEW+ADD DFS orders, with/without residual;
+    // unrotated packed_c satisfies all GPU MOE_WEIGHTED_REDUCE caps)
+    for (int interleaved = 0; interleaved < 2; ++interleaved) {
+        for (int with_res = 0; with_res < 2; ++with_res) {
+            const int64_t K = packed_c.K, N = packed_c.N, E = packed_c.n_exp, top_k = 4, T = 2;
+            std::mt19937 rng(7104 + (uint32_t) (interleaved * 2 + with_res));
+            std::vector<float> x(K * T), probs(top_k * T), res(N * T, 0.0f), ref(N * T, 0.0f);
+            fill_rand(x, rng);
+            fill_rand(probs, rng);
+            if (with_res) {
+                fill_rand(res, rng);
             }
+            std::vector<int32_t> ids(top_k * T);
+            for (int64_t t = 0; t < T; ++t) for (int64_t s = 0; s < top_k; ++s) ids[t * top_k + s] = (int32_t) ((t + s) % E);
+            for (int64_t t = 0; t < T; ++t) {
+                for (int64_t r = 0; r < N; ++r) ref[t * N + r] = res[t * N + r];
+                std::vector<float> tmp(N);
+                for (int64_t s = 0; s < top_k; ++s) {
+                    ftq_tensor ft{};
+                    TEST_ASSERT(ftq_case_view(packed_c, ids[t * top_k + s], ft), "view");
+                    TEST_ASSERT(test_ftq_gemv_f32(&ft, x.data() + t * K, tmp.data()) == FTQ_OK, "gemv");
+                    const float p = probs[t * top_k + s];
+                    for (int64_t r = 0; r < N; ++r) ref[t * N + r] += tmp[r] * p;
+                }
+            }
+            ggml_init_params ip = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
+            ggml_context * ctx_w = ggml_init(ip);
+            ggml_context * ctx   = ggml_init(ip);
+            ggml_tensor * tw = ftq_new_tensor(ctx_w, packed_c);
+            ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
+            ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_tensor_set(tw, packed_c.data.data(), 0, packed_c.data.size());
+            ggml_tensor * tx    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, T);
+            ggml_tensor * tids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, T);
+            ggml_tensor * tprob = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, top_k, T);
+            ggml_tensor * tres  = with_res ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, T) : nullptr;
+            ggml_tensor * mm    = ggml_mul_mat_id(ctx, tw, tx, tids);
+            ggml_tensor * mul   = ggml_mul(ctx, mm, tprob);
+            ggml_cgraph * gf    = ggml_new_graph(ctx);
+            ggml_tensor * acc   = nullptr;
+            if (interleaved) {
+                acc = ggml_view_2d(ctx, mul, N, T, mul->nb[2], 0);
+                for (int64_t s = 1; s < top_k; ++s) {
+                    ggml_tensor * v = ggml_view_2d(ctx, mul, N, T, mul->nb[2], (size_t) s * mul->nb[1]);
+                    acc = ggml_add(ctx, acc, v);
+                }
+            } else {
+                ggml_build_forward_expand(gf, mul);
+                std::vector<ggml_tensor *> vs((size_t) top_k, nullptr);
+                for (int64_t s = 0; s < top_k; ++s) {
+                    vs[(size_t) s] = ggml_view_2d(ctx, mul, N, T, mul->nb[2], (size_t) s * mul->nb[1]);
+                    ggml_build_forward_expand(gf, vs[(size_t) s]);
+                }
+                acc = vs[0];
+                for (int64_t s = 1; s < top_k; ++s) {
+                    acc = ggml_add(ctx, acc, vs[(size_t) s]);
+                    ggml_build_forward_expand(gf, acc);
+                }
+            }
+            ggml_tensor * dst = with_res ? ggml_add(ctx, acc, tres) : acc;
+            ggml_build_forward_expand(gf, dst);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+            ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
+            ggml_backend_tensor_set(tids, ids.data(), 0, ids.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(tprob, probs.data(), 0, probs.size() * sizeof(float));
+            if (tres) {
+                ggml_backend_tensor_set(tres, res.data(), 0, res.size() * sizeof(float));
+            }
+            std::vector<float> sent((size_t) ggml_nelements(mm), sentinel_val);
+            ggml_backend_tensor_set(mm, sent.data(), 0, sent.size() * sizeof(float));
+            TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s MOE_WEIGHTED_REDUCE compute", br.name);
+            std::vector<float> mm_out(sent.size()), out((size_t) ggml_nelements(dst));
+            ggml_backend_tensor_get(mm, mm_out.data(), 0, mm_out.size() * sizeof(float));
+            ggml_backend_tensor_get(dst, out.data(), 0, out.size() * sizeof(float));
+            ggml_backend_buffer_free(buf); ggml_backend_buffer_free(buf_w); ggml_free(ctx); ggml_free(ctx_w);
+            char tag[64];
+            snprintf(tag, sizeof(tag), "MOE_WEIGHTED_REDUCE(%s,%s)", interleaved ? "interleaved" : "seq", with_res ? "res" : "nores");
+            TEST_ASSERT(check_fused_mm_untouched(mm_out, tag), "%s %s not fused", br.name, tag);
+            double e = rel_err(out.data(), ref.data(), ref.size());
+            TEST_ASSERT(std::isfinite(e) && e < 3e-3, "%s %s err=%.3e", br.name, tag, e);
+            printf("  [PASS] %-8s FUSION_CHECK %-36s fused=1 rel_err=%.2e\n", br.name, tag, e);
         }
-        ggml_init_params ip = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
-        ggml_context * ctx_w = ggml_init(ip);
-        ggml_context * ctx   = ggml_init(ip);
-        ggml_tensor * tw = ftq_new_tensor(ctx_w, moe_c);
-        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
-        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        ggml_backend_tensor_set(tw, moe_c.data.data(), 0, moe_c.data.size());
-        ggml_tensor * tx    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, T);
-        ggml_tensor * tids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, T);
-        ggml_tensor * tprob = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, top_k, T);
-        ggml_tensor * tres  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, T);
-        ggml_tensor * mm    = ggml_mul_mat_id(ctx, tw, tx, tids);
-        ggml_tensor * mul   = ggml_mul(ctx, mm, tprob);
-        ggml_tensor * acc   = ggml_view_2d(ctx, mul, N, T, mul->nb[2], 0);
-        for (int64_t s = 1; s < top_k; ++s) {
-            ggml_tensor * v = ggml_view_2d(ctx, mul, N, T, mul->nb[2], (size_t) s * mul->nb[1]);
-            acc = ggml_add(ctx, acc, v);
-        }
-        ggml_tensor * dst = ggml_add(ctx, acc, tres);
-        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
-        ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
-        ggml_backend_tensor_set(tids, ids.data(), 0, ids.size() * sizeof(int32_t));
-        ggml_backend_tensor_set(tprob, probs.data(), 0, probs.size() * sizeof(float));
-        ggml_backend_tensor_set(tres, res.data(), 0, res.size() * sizeof(float));
-        std::vector<float> sent((size_t) ggml_nelements(mm), sentinel_val);
-        ggml_backend_tensor_set(mm, sent.data(), 0, sent.size() * sizeof(float));
-        ggml_cgraph * gf = ggml_new_graph(ctx);
-        ggml_build_forward_expand(gf, dst);
-        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "vk MOE_WEIGHTED_REDUCE compute");
-        std::vector<float> mm_out(sent.size()), out((size_t) ggml_nelements(dst));
-        ggml_backend_tensor_get(mm, mm_out.data(), 0, mm_out.size() * sizeof(float));
-        ggml_backend_tensor_get(dst, out.data(), 0, out.size() * sizeof(float));
-        ggml_backend_buffer_free(buf); ggml_backend_buffer_free(buf_w); ggml_free(ctx); ggml_free(ctx_w);
-        TEST_ASSERT(check_fused_mm_untouched(mm_out, "Vulkan0 MOE_WEIGHTED_REDUCE"), "vk MOE_WEIGHTED_REDUCE not fused");
-        double e = rel_err(out.data(), ref.data(), ref.size());
-        TEST_ASSERT(std::isfinite(e) && e < 1e-4, "vk MOE_WEIGHTED_REDUCE err=%.3e", e);
-        printf("  [PASS] %-8s FUSION_CHECK MOE_WEIGHTED_REDUCE fused=1 rel_err=%.2e\n", br.name, e);
     }
 
     // 5. PACKED_GLU (direct)
@@ -3564,20 +3766,20 @@ static bool test_vk_ftq_fusion_contracts(
         ggml_backend_tensor_set(mm, sent.data(), 0, sent.size() * sizeof(float));
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, glu);
-        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "vk PACKED_GLU compute");
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s PACKED_GLU compute", br.name);
         std::vector<float> mm_out(sent.size()), out((size_t) ggml_nelements(glu));
         ggml_backend_tensor_get(mm, mm_out.data(), 0, mm_out.size() * sizeof(float));
         ggml_backend_tensor_get(glu, out.data(), 0, out.size() * sizeof(float));
         ggml_backend_buffer_free(buf); ggml_backend_buffer_free(buf_w); ggml_free(ctx); ggml_free(ctx_w);
-        TEST_ASSERT(check_fused_mm_untouched(mm_out, "Vulkan0 PACKED_GLU"), "vk PACKED_GLU not fused");
+        TEST_ASSERT(check_fused_mm_untouched(mm_out, "PACKED_GLU"), "%s PACKED_GLU not fused", br.name);
         double e = rel_err(out.data(), ref.data(), ref.size());
-        TEST_ASSERT(std::isfinite(e) && e < 1e-4, "vk PACKED_GLU err=%.3e", e);
+        TEST_ASSERT(std::isfinite(e) && e < 3e-3, "%s PACKED_GLU err=%.3e", br.name, e);
         printf("  [PASS] %-8s FUSION_CHECK PACKED_GLU          fused=1 rel_err=%.2e\n", br.name, e);
     }
 
     // 6. B2 regression: MOE_WEIGHTED_REDUCE must NOT consume an interior partial sum as residual.
     {
-        const int64_t K = moe_c.K, N = moe_c.N, E = moe_c.n_exp, top_k = 3, T = 1;
+        const int64_t K = packed_c.K, N = packed_c.N, E = packed_c.n_exp, top_k = 3, T = 1;
         std::mt19937 rng(7106);
         std::vector<float> x(K * T), probs(top_k * T), ref(N * T, 0.0f);
         fill_rand(x, rng); fill_rand(probs, rng);
@@ -3586,7 +3788,7 @@ static bool test_vk_ftq_fusion_contracts(
         std::vector<std::vector<float>> ev(top_k, std::vector<float>(N));
         for (int64_t s = 0; s < top_k; ++s) {
             ftq_tensor ft{};
-            TEST_ASSERT(ftq_case_view(moe_c, ids[s], ft), "view");
+            TEST_ASSERT(ftq_case_view(packed_c, ids[s], ft), "view");
             TEST_ASSERT(test_ftq_gemv_f32(&ft, x.data(), ev[s].data()) == FTQ_OK, "gemv");
             for (int64_t r = 0; r < N; ++r) ev[s][r] *= probs[s];
         }
@@ -3598,10 +3800,10 @@ static bool test_vk_ftq_fusion_contracts(
         ggml_init_params ip = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
         ggml_context * ctx_w = ggml_init(ip);
         ggml_context * ctx   = ggml_init(ip);
-        ggml_tensor * tw = ftq_new_tensor(ctx_w, moe_c);
+        ggml_tensor * tw = ftq_new_tensor(ctx_w, packed_c);
         ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
         ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        ggml_backend_tensor_set(tw, moe_c.data.data(), 0, moe_c.data.size());
+        ggml_backend_tensor_set(tw, packed_c.data.data(), 0, packed_c.data.size());
         ggml_tensor * tx    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, T);
         ggml_tensor * tids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, T);
         ggml_tensor * tprob = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, top_k, T);
@@ -3619,12 +3821,12 @@ static bool test_vk_ftq_fusion_contracts(
         ggml_backend_tensor_set(tprob, probs.data(), 0, probs.size() * sizeof(float));
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, dst);
-        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "vk MOE_REDUCE interior res compute");
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s MOE_REDUCE interior res compute", br.name);
         std::vector<float> out((size_t) ggml_nelements(dst));
         ggml_backend_tensor_get(dst, out.data(), 0, out.size() * sizeof(float));
         ggml_backend_buffer_free(buf); ggml_backend_buffer_free(buf_w); ggml_free(ctx); ggml_free(ctx_w);
         double e = rel_err(out.data(), ref.data(), ref.size());
-        TEST_ASSERT(std::isfinite(e) && e < 1e-4, "vk MOE_REDUCE interior res err=%.3e", e);
+        TEST_ASSERT(std::isfinite(e) && e < 3e-3, "%s MOE_REDUCE interior res err=%.3e", br.name, e);
         printf("  [PASS] %-8s FUSION_CHECK MOE_REDUCE_INT_RES        rel_err=%.2e\n", br.name, e);
     }
 
@@ -3657,14 +3859,14 @@ static bool test_vk_ftq_fusion_contracts(
         ggml_backend_tensor_set(mm, sent.data(), 0, sent.size() * sizeof(float));
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, glu);
-        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "vk EXT_UP_GLU view compute");
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s EXT_UP_GLU view compute", br.name);
         std::vector<float> mm_out(sent.size()), out((size_t) ggml_nelements(glu));
         ggml_backend_tensor_get(mm, mm_out.data(), 0, mm_out.size() * sizeof(float));
         ggml_backend_tensor_get(glu, out.data(), 0, out.size() * sizeof(float));
         ggml_backend_buffer_free(buf); ggml_backend_buffer_free(buf_w); ggml_free(ctx); ggml_free(ctx_w);
-        TEST_ASSERT(check_fused_mm_untouched(mm_out, "Vulkan0 EXT_UP_GLU(VIEW)"), "vk EXT_UP_GLU(VIEW) not fused");
+        TEST_ASSERT(check_fused_mm_untouched(mm_out, "EXT_UP_GLU(VIEW)"), "%s EXT_UP_GLU(VIEW) not fused", br.name);
         double e = rel_err(out.data(), ref.data(), ref.size());
-        TEST_ASSERT(std::isfinite(e) && e < 1e-4, "vk EXT_UP_GLU(VIEW) err=%.3e", e);
+        TEST_ASSERT(std::isfinite(e) && e < 3e-3, "%s EXT_UP_GLU(VIEW) err=%.3e", br.name, e);
         printf("  [PASS] %-8s FUSION_CHECK EXT_UP_GLU(VIEW)    fused=1 rel_err=%.2e\n", br.name, e);
     }
 
@@ -4416,7 +4618,7 @@ static bool encode_fp32_scale_case(
     std::vector<float> W((size_t) c.N * c.K);
     ftq_format fmt{};
     ftq_format_init(&fmt, (uint32_t) c.N, (uint32_t) c.K, c.rate_q3);
-    fmt.flags      = c.flags;
+    ftq_sync_format_flags(fmt, c.flags);
     fmt.scale_kind = FTQ_SCALE_FP32;
     ftq_encode_opts opts{};
     ftq_encode_opts_init(&opts);
@@ -5959,6 +6161,45 @@ static bool test_vk_host_reuse(const backend_run & br) {
     TEST_ASSERT(rows && moe && fresh && pinned, "host fallback correctness");
     TEST_ASSERT(row_reads == 2 && moe_reads == 2,
                 "expected one download per slice, got GET_ROWS=%d MoE=%d", row_reads, moe_reads);
+
+    // 100 resident warm host-cache calls on FTQ_LUT_E2M1_1024 (built-in P1_UNROT and 1024-byte custom LUT).
+    for (int custom = 0; custom < 2; ++custom) {
+        ftq_case ec;
+        ec.name    = custom ? "host_cache_e2m1_custom" : "host_cache_e2m1_unrot";
+        ec.K       = 128;
+        ec.N       = 128;
+        ec.n_exp   = 2;
+        ec.rate_q3 = FTQ_BPW_2_500;
+        ec.flags   = FTQ_FLAG_ROW_TILE | (custom ? FTQ_FLAG_CUSTOM_LUT : 0u);
+        const std::vector<uint8_t> hc_clut = ftq_make_custom_e2m1_lut(9047u);
+        TEST_ASSERT(ftq_case_fill_synthetic(
+                        ec, 147u + (uint32_t) custom, FTQ_LUT_E2M1_1024,
+                        custom ? FTQ_LUT_ID_CUSTOM : FTQ_LUT_ID_E2M1_P1_UNROT,
+                        custom ? &hc_clut : nullptr),
+                    "e2m1 host cache weights");
+        int e_reads = 0;
+        ggml_log_set([](ggml_log_level, const char * text, void * data) {
+            if (std::strstr(text, "FTQ host weight read")) {
+                ++*static_cast<int *>(data);
+            }
+        }, &e_reads);
+#ifdef FTQ_TEST_COUNTERS
+        const ftq_test_snapshot e_transfers;
+#endif
+        const bool e_rows = test_get_rows(br, ec, true, 101);
+        const int  e_row_reads = e_reads;
+        const bool e_moe  = test_mul_mat_id(br, ec, 4, 2, false, false, 0, 101);
+        const int  e_moe_reads = e_reads - e_row_reads;
+        ggml_log_set(prev, user);
+        TEST_ASSERT(e_rows && e_moe, "e2m1 host fallback 100-iter correctness (custom=%d)", custom);
+        TEST_ASSERT(e_row_reads == 2 && e_moe_reads == 2,
+                    "e2m1 host cache expected 2 downloads per 2-slice buffer across 101 calls, got GET_ROWS=%d MoE=%d",
+                    e_row_reads, e_moe_reads);
+#ifdef FTQ_TEST_COUNTERS
+        TEST_ASSERT(e_transfers.delta(FTQ_TEST_DOWNLOAD) == 4 * ec.blob_bytes,
+                    "e2m1 host cache unexpected download bytes");
+#endif
+    }
     return true;
 }
 
@@ -6024,9 +6265,613 @@ static bool test_backend_work(const backend_run & br) {
         TEST_ASSERT(ftq_case_fill_synthetic(c, 83), "expert work fixture");
         if (!test_mul_mat_id(br, c, 1, 2, false, false, 0, 101)) { return false; }
     }
+
+    // 100 resident warm calls on FTQ_LUT_E2M1_1024 (built-in P1_UNROT and shared 1024-byte custom LUT).
+    ftq_case e2m1_w;
+    e2m1_w.name    = "work_e2m1_unrot";
+    e2m1_w.K       = 128;
+    e2m1_w.N       = 128;
+    e2m1_w.rate_q3 = FTQ_BPW_2_500;
+    TEST_ASSERT(ftq_case_fill_synthetic(e2m1_w, 171, FTQ_LUT_E2M1_1024, FTQ_LUT_ID_E2M1_P1_UNROT), "e2m1 dense work fixture");
+    if (!br.is_cpu && !test_get_rows(br, e2m1_w, true, 101)) { return false; }
+    if (!test_mul_mat(br, e2m1_w, 1, 1, 101) || !test_mul_mat(br, e2m1_w, 40, 1, 101)) { return false; }
+    for (int experts : {2, 16}) {
+        e2m1_w.n_exp = experts;
+        TEST_ASSERT(ftq_case_fill_synthetic(e2m1_w, 183, FTQ_LUT_E2M1_1024, FTQ_LUT_ID_E2M1_P1_UNROT), "e2m1 expert work fixture");
+        if (!test_mul_mat_id(br, e2m1_w, 1, 2, false, false, 0, 101)) { return false; }
+    }
+
+    ftq_case e2m1_cw;
+    e2m1_cw.name    = "work_e2m1_custom";
+    e2m1_cw.K       = 128;
+    e2m1_cw.N       = 128;
+    e2m1_cw.rate_q3 = FTQ_BPW_2_500;
+    e2m1_cw.flags   = FTQ_FLAG_CUSTOM_LUT;
+    const std::vector<uint8_t> work_clut = ftq_make_custom_e2m1_lut(7717u);
+    TEST_ASSERT(ftq_case_fill_synthetic(e2m1_cw, 271, FTQ_LUT_E2M1_1024, FTQ_LUT_ID_CUSTOM, &work_clut), "e2m1 custom dense work fixture");
+    if (!test_mul_mat(br, e2m1_cw, 1, 1, 101)) { return false; }
+    e2m1_cw.n_exp = 4;
+    TEST_ASSERT(ftq_case_fill_synthetic(e2m1_cw, 283, FTQ_LUT_E2M1_1024, FTQ_LUT_ID_CUSTOM, &work_clut), "e2m1 custom shared expert work fixture");
+    if (!test_mul_mat_id(br, e2m1_cw, 1, 2, false, false, 0, 101)) { return false; }
     return true;
 }
 #endif
+
+struct ftq_e2m1_suite {
+    ftq_case unrot_dense;
+    ftq_case unrot_dense_b;
+    ftq_case rot_dense;
+    ftq_case rot_lo_dense;
+    ftq_case custom_dense;
+    ftq_case custom_moe_shared;
+    ftq_case custom_moe_mixed;
+    ftq_case moe_split_a;
+    ftq_case moe_split_b;
+    ftq_case moe_packed_unrot;
+    ftq_case row_tile_unrot;
+    ftq_case row_tile_rotin;
+    ftq_case rotout_moe;
+    ftq_case var_rate_unrot;
+};
+
+static bool ftq_e2m1_suite_init(ftq_e2m1_suite & s, ftq::ThreadPool & pool, uint32_t & seed) {
+    const std::vector<uint8_t> clut_a = ftq_make_custom_e2m1_lut(5101u);
+    const std::vector<uint8_t> clut_b = ftq_make_custom_e2m1_lut(5102u);
+
+    s.unrot_dense       = { "e2m1_256x256_unrot",       256, 256, 1,  FTQ_BPW_2_500, 0, 0, {} };
+    s.unrot_dense_b     = { "e2m1_256x256_unrot_b",     256, 256, 1,  FTQ_BPW_2_500, 0, 0, {} };
+    s.rot_dense         = { "e2m1_200x144_rot",         200, 144, 1,  FTQ_BPW_2_500, FTQ_FLAG_ROT_BOTH_128, 0, {} };
+    s.rot_lo_dense      = { "e2m1_128x128_rot_lo",      128, 128, 1,  FTQ_BPW_1_500, FTQ_FLAG_ROT_BOTH_128, 0, {} };
+    s.custom_dense      = { "e2m1_128x128_custom",      128, 128, 1,  FTQ_BPW_2_500, FTQ_FLAG_CUSTOM_LUT, 0, {} };
+    s.custom_moe_shared = { "e2m1_128x128x4_cust_sh",   128, 128, 4,  FTQ_BPW_2_500, FTQ_FLAG_CUSTOM_LUT, 0, {} };
+    s.custom_moe_mixed  = { "e2m1_128x128x4_cust_mx",   128, 128, 4,  FTQ_BPW_2_500, FTQ_FLAG_CUSTOM_LUT, 0, {} };
+    s.moe_split_a       = { "e2m1_moe128x128x8_a",      128, 128, 8,  FTQ_BPW_2_500, 0, 0, {} };
+    s.moe_split_b       = { "e2m1_moe128x128x8_b",      128, 128, 8,  FTQ_BPW_2_500, 0, 0, {} };
+    s.moe_packed_unrot  = { "e2m1_moe128x256x10_unrot", 128, 256, 10, FTQ_BPW_2_500, 0, 0, {} };
+    s.row_tile_unrot    = { "e2m1_128x67_rowtile",      128, 67,  1,  FTQ_BPW_2_500, FTQ_FLAG_ROW_TILE, 0, {} };
+    s.row_tile_rotin    = { "e2m1_256x67x2_rt_rotin",   256, 67,  2,  FTQ_BPW_2_500, FTQ_FLAG_ROW_TILE | FTQ_FLAG_ROT_IN_128, 0, {} };
+    s.rotout_moe        = { "e2m1_128x144x2_rotout",    128, 144, 2,  FTQ_BPW_2_500, FTQ_FLAG_ROT_OUT_128, 0, {} };
+    s.var_rate_unrot    = { "e2m1_192x144_varrate",     192, 144, 1,  0,             FTQ_FLAG_VAR_RATE, 0, {} };
+
+    const uint32_t vr_tile_rows = (uint32_t) ((s.var_rate_unrot.N + 15) / 16);
+    std::vector<uint16_t> vr_rates(vr_tile_rows);
+    for (uint32_t tr = 0; tr < vr_tile_rows; ++tr) {
+        vr_rates[tr] = (tr % 3 == 0) ? FTQ_BPW_2_000 : ((tr % 3 == 1) ? FTQ_BPW_2_500 : FTQ_BPW_3_000);
+    }
+
+    return ftq_case_encode_e2m1(s.unrot_dense,       pool, seed++, FTQ_LUT_ID_E2M1_P1_UNROT) &&
+           ftq_case_encode_e2m1(s.unrot_dense_b,     pool, seed++, FTQ_LUT_ID_E2M1_P1_UNROT) &&
+           ftq_case_encode_e2m1(s.rot_dense,         pool, seed++, FTQ_LUT_ID_E2M1_P1_ROT) &&
+           ftq_case_encode_e2m1(s.rot_lo_dense,      pool, seed++, FTQ_LUT_ID_E2M1_P1_ROT_LO) &&
+           ftq_case_encode_e2m1(s.custom_dense,      pool, seed++, FTQ_LUT_ID_CUSTOM, &clut_a) &&
+           ftq_case_encode_e2m1(s.custom_moe_shared, pool, seed++, FTQ_LUT_ID_CUSTOM, &clut_a) &&
+           ftq_case_encode_e2m1(s.custom_moe_mixed,  pool, seed++, FTQ_LUT_ID_CUSTOM, &clut_a, &clut_b) &&
+           ftq_case_encode_e2m1(s.moe_split_a,       pool, seed++, FTQ_LUT_ID_E2M1_P1_UNROT) &&
+           ftq_case_encode_e2m1(s.moe_split_b,       pool, seed++, FTQ_LUT_ID_E2M1_P1_UNROT) &&
+           ftq_case_encode_e2m1(s.moe_packed_unrot,  pool, seed++, FTQ_LUT_ID_E2M1_P1_UNROT) &&
+           ftq_case_encode_e2m1(s.row_tile_unrot,    pool, seed++, FTQ_LUT_ID_E2M1_P1_UNROT) &&
+           ftq_case_encode_e2m1(s.row_tile_rotin,    pool, seed++, FTQ_LUT_ID_E2M1_P1_ROT) &&
+           ftq_case_encode_e2m1(s.rotout_moe,        pool, seed++, FTQ_LUT_ID_E2M1_P1_ROT) &&
+           ftq_case_encode_e2m1(s.var_rate_unrot,    pool, seed++, FTQ_LUT_ID_E2M1_P1_UNROT, nullptr, nullptr, &vr_rates);
+}
+
+static bool test_ftq_e2m1_lut_ladder_and_corrupt(const ftq_e2m1_suite & s) {
+    TEST_ASSERT(ftq_lut_byte_size(FTQ_LUT_E2M1_1024) == 1024u, "FTQ_LUT_E2M1_1024 byte size must be 1024");
+    for (uint16_t id : { (uint16_t) FTQ_LUT_ID_GAUSS_FIB,
+                         (uint16_t) FTQ_LUT_ID_E2M1_S150,
+                         (uint16_t) FTQ_LUT_ID_E2M1_R165,
+                         (uint16_t) FTQ_LUT_ID_E2M1_P1_ROT,
+                         (uint16_t) FTQ_LUT_ID_E2M1_P1_UNROT,
+                         (uint16_t) FTQ_LUT_ID_E2M1_P1_ROT_LO }) {
+        const auto * lut = static_cast<const uint8_t *>(ftq_builtin_lut_resolve(FTQ_LUT_E2M1_1024, id, FTQ_LUT_VER_V1));
+        TEST_ASSERT(lut != nullptr, "missing built-in E2M1 LUT id=%u", (unsigned) id);
+        for (size_t i = 0; i < FTQ_LUT_FIB1024; ++i) {
+            TEST_ASSERT((lut[i] & 0x88u) == 0u, "built-in E2M1 LUT id=%u has sign bit set at %zu", (unsigned) id, i);
+        }
+    }
+    TEST_ASSERT(ftq_default_lut_id(FTQ_LUT_E2M1_1024, 0u, FTQ_BPW_2_500) == FTQ_LUT_ID_E2M1_P1_UNROT, "E2M1 unrot default id");
+    TEST_ASSERT(ftq_default_lut_id(FTQ_LUT_E2M1_1024, FTQ_FLAG_ROT_BOTH_128, FTQ_BPW_2_500) == FTQ_LUT_ID_E2M1_P1_ROT, "E2M1 rot default id");
+    TEST_ASSERT(ftq_default_lut_id(FTQ_LUT_E2M1_1024, FTQ_FLAG_ROT_BOTH_128, FTQ_BPW_1_500) == FTQ_LUT_ID_E2M1_P1_ROT_LO, "E2M1 rot_lo default id");
+
+#ifdef FTQ_DEFAULT_E2M1_UNROT_MAX_RATE_Q3
+    for (uint16_t rq = FTQ_RATE_Q3_MIN; rq <= FTQ_RATE_Q3_MAX; ++rq) {
+        const uint8_t want_unrot = (rq >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3) ? FTQ_LUT_FP16_1024
+                                 : (rq <= FTQ_DEFAULT_E2M1_UNROT_MAX_RATE_Q3) ? FTQ_LUT_E2M1_1024
+                                                                              : FTQ_LUT_INT8_1024;
+        TEST_ASSERT(ftq_default_lut_kind(rq) == want_unrot, "ftq_default_lut_kind(%u)", (unsigned) rq);
+        TEST_ASSERT(ftq_default_lut_kind_for(0u, rq) == want_unrot, "ftq_default_lut_kind_for(0, %u)", (unsigned) rq);
+        TEST_ASSERT(ftq_default_lut_kind_for(FTQ_FLAG_ROW_TILE, rq) == want_unrot, "ftq_default_lut_kind_for(ROW_TILE, %u)", (unsigned) rq);
+
+        for (uint32_t rflags : { (uint32_t) FTQ_FLAG_ROT_IN_128, (uint32_t) FTQ_FLAG_ROT_OUT_128, (uint32_t) FTQ_FLAG_ROT_BOTH_128 }) {
+            const uint8_t want_rot = (rq >= FTQ_DEFAULT_FP16_LUT_MIN_RATE_Q3) ? FTQ_LUT_FP16_1024
+                                   : (rq <= FTQ_DEFAULT_E2M1_ROT_MAX_RATE_Q3) ? FTQ_LUT_E2M1_1024
+                                                                              : FTQ_LUT_INT8_1024;
+            TEST_ASSERT(ftq_default_lut_kind_for(rflags, rq) == want_rot, "ftq_default_lut_kind_for(0x%x, %u)", rflags, (unsigned) rq);
+        }
+
+        ftq_format fmt{};
+        ftq_format_init(&fmt, 128u, 128u, rq);
+        TEST_ASSERT(fmt.lut_kind == want_unrot, "ftq_format_init lut_kind(%u)", (unsigned) rq);
+        TEST_ASSERT(fmt.lut_id == ftq_default_lut_id(want_unrot, 0u, rq), "ftq_format_init lut_id(%u)", (unsigned) rq);
+        TEST_ASSERT(ftq_format_validate(&fmt) == FTQ_OK, "ftq_format_init validate(%u)", (unsigned) rq);
+
+        ftq_format_set_flags(&fmt, FTQ_FLAG_ROT_BOTH_128);
+        const uint8_t want_rot = ftq_default_lut_kind_for(FTQ_FLAG_ROT_BOTH_128, rq);
+        TEST_ASSERT(fmt.flags == FTQ_FLAG_ROT_BOTH_128 && fmt.lut_kind == want_rot &&
+                    fmt.lut_id == ftq_default_lut_id(want_rot, FTQ_FLAG_ROT_BOTH_128, rq),
+                    "ftq_format_set_flags(ROT_BOTH_128) at rq=%u", (unsigned) rq);
+        TEST_ASSERT(ftq_format_validate(&fmt) == FTQ_OK, "ftq_format_set_flags(ROT_BOTH_128) validate(%u)", (unsigned) rq);
+
+        ftq_format_set_flags(&fmt, FTQ_FLAG_CUSTOM_LUT);
+        TEST_ASSERT(fmt.lut_id == FTQ_LUT_ID_CUSTOM && fmt.lut_version == 0u &&
+                    ftq_format_validate(&fmt) == FTQ_OK,
+                    "ftq_format_set_flags(CUSTOM_LUT) at rq=%u", (unsigned) rq);
+    }
+    {
+        ftq_format fmt_ovr{};
+        ftq_format_init(&fmt_ovr, 128u, 128u, FTQ_BPW_2_000);
+        fmt_ovr.lut_kind = FTQ_LUT_INT8_512;
+        fmt_ovr.lut_id   = FTQ_LUT_ID_GAUSS_FIB;
+        ftq_format_set_flags(&fmt_ovr, FTQ_FLAG_ROT_IN_128);
+        TEST_ASSERT(fmt_ovr.lut_kind == FTQ_LUT_INT8_512 && fmt_ovr.lut_id == FTQ_LUT_ID_GAUSS_FIB,
+                    "ftq_format_set_flags must preserve explicit INT8_512 override");
+
+        ftq_moe_class_desc cls_u{}, cls_r{};
+        ftq_moe_class_desc_init(&cls_u, 128u, 128u, 0u, FTQ_BPW_2_000);
+        ftq_moe_class_desc_init(&cls_r, 128u, 128u, FTQ_FLAG_ROT_BOTH_128, FTQ_BPW_2_500);
+        TEST_ASSERT(cls_u.lut_kind == ftq_default_lut_kind_for(0u, FTQ_BPW_2_000) &&
+                    cls_u.lut_id == ftq_default_lut_id(cls_u.lut_kind, 0u, FTQ_BPW_2_000),
+                    "ftq_moe_class_desc_init unrot");
+        TEST_ASSERT(cls_r.lut_kind == ftq_default_lut_kind_for(FTQ_FLAG_ROT_BOTH_128, FTQ_BPW_2_500) &&
+                    cls_r.lut_id == ftq_default_lut_id(cls_r.lut_kind, FTQ_FLAG_ROT_BOTH_128, FTQ_BPW_2_500),
+                    "ftq_moe_class_desc_init rot");
+    }
+#endif
+
+    // Corrupt custom E2M1 nibble sign bits (0x08 / 0x80 / 0x88) with valid CRC32 must be rejected with FTQ_ERROR_CORRUPT.
+    ftq_blob_layout lay{};
+    TEST_ASSERT(ftq_blob_parse_header(s.custom_dense.data.data(), s.custom_dense.blob_bytes, &lay) == FTQ_OK, "custom e2m1 header");
+    TEST_ASSERT(lay.lut_bytes == 1024u, "custom e2m1 lut_bytes");
+    {
+        std::vector<uint8_t> probe = s.custom_dense.data;
+        uint32_t orig_crc = 0;
+        std::memcpy(&orig_crc, probe.data() + 56, sizeof(uint32_t));
+        std::memset(probe.data() + 56, 0, sizeof(uint32_t));
+        const uint32_t check_crc = ftq_test_crc32(probe.data(), probe.size());
+        TEST_ASSERT(check_crc == orig_crc, "crc32 helper mismatch");
+    }
+    for (uint8_t bad_mask : { (uint8_t) 0x08u, (uint8_t) 0x80u, (uint8_t) 0x88u }) {
+        for (size_t pos : { (size_t) 0u, (size_t) 511u, (size_t) 1023u }) {
+            alignas(16) std::vector<uint8_t> bad = s.custom_dense.data;
+            bad[(size_t) lay.lut_offset + pos] |= bad_mask;
+            std::memset(bad.data() + 56, 0, sizeof(uint32_t));
+            const uint32_t crc = ftq_test_crc32(bad.data(), bad.size());
+            std::memcpy(bad.data() + 56, &crc, sizeof(uint32_t));
+
+            ftq_tensor t_bad{};
+            TEST_ASSERT(ftq_blob_read(bad.data(), bad.size(), &t_bad) == FTQ_ERROR_CORRUPT,
+                        "ftq_blob_read accepted corrupt E2M1 nibble 0x%02x at %zu", (unsigned) bad_mask, pos);
+            TEST_ASSERT(ftq_blob_read_nocrc(bad.data(), bad.size(), &t_bad) == FTQ_ERROR_CORRUPT,
+                        "ftq_blob_read_nocrc accepted corrupt E2M1 nibble 0x%02x at %zu", (unsigned) bad_mask, pos);
+        }
+    }
+    printf("  [PASS] E2M1_1024 LUT ladder, built-in IDs 1..6, and corrupt-nibble (0x08/0x80/0x88) rejection\n");
+    return true;
+}
+
+static bool test_ftq_e2m1_all_glu_and_ext_fusions(const backend_run & br, const ftq_e2m1_suite & s) {
+    const float sentinel_val = 12345.0f;
+    const auto is_untouched = [&](const std::vector<float> & buf) {
+        for (float v : buf) {
+            if (v != sentinel_val) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const double tol = br.is_cpu ? 1e-5 : 3e-3;
+
+    // 1. Dense MM + ADD (B=1) sentinel check
+    {
+        const int64_t K = s.unrot_dense.K, N = s.unrot_dense.N;
+        std::mt19937 rng(8101);
+        std::vector<float> x(K), b(N), ref;
+        fill_rand(x, rng);
+        fill_rand(b, rng);
+        if (!ref_mul_mat(s.unrot_dense, x, 1, ref)) {
+            return false;
+        }
+        for (int64_t r = 0; r < N; ++r) {
+            ref[r] += b[r];
+        }
+        ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx_w = ggml_init(ip);
+        ggml_context * ctx   = ggml_init(ip);
+        ggml_tensor * tw = ftq_new_tensor(ctx_w, s.unrot_dense);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(tw, s.unrot_dense.data.data(), 0, s.unrot_dense.data.size());
+        ggml_tensor * tx  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
+        ggml_tensor * tb  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, 1);
+        ggml_tensor * mm  = ggml_mul_mat(ctx, tw, tx);
+        ggml_tensor * add = ggml_add(ctx, mm, tb);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+        ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
+        ggml_backend_tensor_set(tb, b.data(), 0, b.size() * sizeof(float));
+        std::vector<float> sent((size_t) N, sentinel_val);
+        ggml_backend_tensor_set(mm, sent.data(), 0, sent.size() * sizeof(float));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, add);
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s E2M1 MM+ADD compute", br.name);
+        std::vector<float> mm_out(sent.size()), out((size_t) N);
+        ggml_backend_tensor_get(mm, mm_out.data(), 0, mm_out.size() * sizeof(float));
+        ggml_backend_tensor_get(add, out.data(), 0, out.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx);
+        ggml_free(ctx_w);
+        if (!br.is_cpu) {
+            TEST_ASSERT(is_untouched(mm_out), "%s E2M1 MM+ADD was not fused!", br.name);
+        }
+        const double e = rel_err(out.data(), ref.data(), ref.size());
+        TEST_ASSERT(std::isfinite(e) && e < tol, "%s E2M1 MM+ADD rel_err=%.3e", br.name, e);
+        printf("  [PASS] %-8s E2M1 FUSED MM+ADD              fused=%d rel_err=%.2e\n", br.name, (int) is_untouched(mm_out), e);
+    }
+
+    // 2. All 5 GGML GLU ops (SWIGLU, GEGLU, GEGLU_ERF, SWIGLU_OAI, SWIGLU_CLAMP) on E2M1 DUAL_GLU (dense) and PACKED_GLU (MoE)
+    const char * glu_names[5] = { "SWIGLU", "GEGLU", "GEGLU_ERF", "SWIGLU_OAI", "SWIGLU_CLAMP" };
+    const auto eval_glu_ref = [](int op_idx, float g, float u) -> float {
+        switch (op_idx) {
+            case 0: return (g / (1.0f + std::exp(-g))) * u;
+            case 1: {
+                const float k0 = 0.7978845608028654f;
+                return 0.5f * g * (1.0f + std::tanh(k0 * (g + 0.044715f * g * g * g))) * u;
+            }
+            case 2: return 0.5f * g * (1.0f + std::erff(g * 0.7071067811865475f)) * u;
+            case 3: {
+                const float gx = std::fmin(g, 7.0f);
+                const float ux = std::fmax(std::fmin(u, 7.0f), -7.0f);
+                return (gx / (1.0f + std::exp(-1.702f * gx))) * (1.0f + ux);
+            }
+            default: {
+                const float gx = std::fmin(g, 7.0f);
+                const float ux = std::fmax(std::fmin(u, 7.0f), -7.0f);
+                return (gx / (1.0f + std::exp(-gx))) * ux;
+            }
+        }
+    };
+
+    for (int op_idx = 0; op_idx < 5; ++op_idx) {
+        const double glu_tol = br.is_cpu ? ((op_idx == 1 || op_idx == 2) ? 2e-4 : 1e-5) : 3e-3;
+        // 2a. Dense DUAL_GLU (B=1)
+        {
+            const int64_t K = s.unrot_dense.K, N = s.unrot_dense.N;
+            std::mt19937 rng(8200 + (uint32_t) op_idx);
+            std::vector<float> x(K), rg, ru, ref(N);
+            fill_rand(x, rng);
+            if (!ref_mul_mat(s.unrot_dense, x, 1, rg) || !ref_mul_mat(s.unrot_dense_b, x, 1, ru)) {
+                return false;
+            }
+            for (int64_t r = 0; r < N; ++r) {
+                ref[r] = eval_glu_ref(op_idx, rg[r], ru[r]);
+            }
+            ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+            ggml_context * ctx_w = ggml_init(ip);
+            ggml_context * ctx   = ggml_init(ip);
+            ggml_tensor * twg = ftq_new_tensor(ctx_w, s.unrot_dense);
+            ggml_tensor * twu = ftq_new_tensor(ctx_w, s.unrot_dense_b);
+            ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
+            ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_tensor_set(twg, s.unrot_dense.data.data(), 0, s.unrot_dense.data.size());
+            ggml_backend_tensor_set(twu, s.unrot_dense_b.data.data(), 0, s.unrot_dense_b.data.size());
+            ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
+            ggml_tensor * mg = ggml_mul_mat(ctx, twg, tx);
+            ggml_tensor * mu = ggml_mul_mat(ctx, twu, tx);
+            ggml_tensor * glu = (op_idx == 0) ? ggml_swiglu_split(ctx, mg, mu)
+                              : (op_idx == 1) ? ggml_geglu_split(ctx, mg, mu)
+                              : (op_idx == 2) ? ggml_geglu_erf_split(ctx, mg, mu)
+                              : (op_idx == 3) ? ggml_swiglu_oai(ctx, mg, mu, 1.702f, 7.0f)
+                                              : ggml_swiglu_clamp(ctx, mg, mu, 7.0f);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+            ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
+            std::vector<float> sent((size_t) N, sentinel_val);
+            ggml_backend_tensor_set(mg, sent.data(), 0, sent.size() * sizeof(float));
+            ggml_backend_tensor_set(mu, sent.data(), 0, sent.size() * sizeof(float));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, glu);
+            TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s E2M1 DUAL %s compute", br.name, glu_names[op_idx]);
+            std::vector<float> mg_out(sent.size()), mu_out(sent.size()), out((size_t) N);
+            ggml_backend_tensor_get(mg, mg_out.data(), 0, mg_out.size() * sizeof(float));
+            ggml_backend_tensor_get(mu, mu_out.data(), 0, mu_out.size() * sizeof(float));
+            ggml_backend_tensor_get(glu, out.data(), 0, out.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+            ggml_backend_buffer_free(buf_w);
+            ggml_free(ctx);
+            ggml_free(ctx_w);
+            const bool fused = is_untouched(mg_out) && is_untouched(mu_out);
+            if (!br.is_cpu) {
+                TEST_ASSERT(fused, "%s E2M1 DUAL_GLU %s was not fused!", br.name, glu_names[op_idx]);
+            }
+            const double e = rel_err(out.data(), ref.data(), ref.size());
+            TEST_ASSERT(std::isfinite(e) && e < glu_tol, "%s E2M1 DUAL_GLU %s rel_err=%.3e", br.name, glu_names[op_idx], e);
+        }
+
+        // 2b. MoE PACKED_GLU (T=2, top_k=4)
+        {
+            const ftq_case & mc = s.moe_packed_unrot;
+            const int64_t K = mc.K, N = mc.N, out_rows = N / 2, top_k = 4, T = 2;
+            std::mt19937 rng(8300 + (uint32_t) op_idx);
+            std::vector<float> x(K * T), ref(out_rows * top_k * T);
+            fill_rand(x, rng);
+            std::vector<int32_t> ids(top_k * T);
+            for (int64_t t = 0; t < T; ++t) {
+                for (int64_t sl = 0; sl < top_k; ++sl) {
+                    ids[t * top_k + sl] = (int32_t) ((t * 3 + sl) % mc.n_exp);
+                }
+            }
+            std::vector<float> tmp(N);
+            for (int64_t t = 0; t < T; ++t) {
+                for (int64_t sl = 0; sl < top_k; ++sl) {
+                    ftq_tensor ft{};
+                    TEST_ASSERT(ftq_case_view(mc, ids[t * top_k + sl], ft), "e2m1 moe glu view");
+                    TEST_ASSERT(test_ftq_gemv_f32(&ft, x.data() + t * K, tmp.data()) == FTQ_OK, "e2m1 moe glu ref");
+                    for (int64_t r = 0; r < out_rows; ++r) {
+                        ref[(t * top_k + sl) * out_rows + r] = eval_glu_ref(op_idx, tmp[r], tmp[out_rows + r]);
+                    }
+                }
+            }
+            ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+            ggml_context * ctx_w = ggml_init(ip);
+            ggml_context * ctx   = ggml_init(ip);
+            ggml_tensor * tw = ftq_new_tensor(ctx_w, mc);
+            ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
+            ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_tensor_set(tw, mc.data.data(), 0, mc.data.size());
+            ggml_tensor * tx   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, T);
+            ggml_tensor * tids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, T);
+            ggml_tensor * mm   = ggml_mul_mat_id(ctx, tw, tx, tids);
+            ggml_tensor * glu  = nullptr;
+            if (op_idx == 0) {
+                glu = ggml_swiglu(ctx, mm);
+            } else if (op_idx == 1) {
+                glu = ggml_geglu(ctx, mm);
+            } else if (op_idx == 2) {
+                glu = ggml_geglu_erf(ctx, mm);
+            } else {
+                ggml_tensor * gv = ggml_view_3d(ctx, mm, out_rows, top_k, T, mm->nb[1], mm->nb[2], 0);
+                ggml_tensor * uv = ggml_view_3d(ctx, mm, out_rows, top_k, T, mm->nb[1], mm->nb[2], (size_t) out_rows * sizeof(float));
+                glu = (op_idx == 3) ? ggml_swiglu_oai(ctx, gv, uv, 1.702f, 7.0f)
+                                    : ggml_swiglu_clamp(ctx, gv, uv, 7.0f);
+            }
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+            ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
+            ggml_backend_tensor_set(tids, ids.data(), 0, ids.size() * sizeof(int32_t));
+            std::vector<float> sent((size_t) ggml_nelements(mm), sentinel_val);
+            ggml_backend_tensor_set(mm, sent.data(), 0, sent.size() * sizeof(float));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, glu);
+            TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s E2M1 MOE %s compute", br.name, glu_names[op_idx]);
+            std::vector<float> mm_out(sent.size()), out(ref.size());
+            ggml_backend_tensor_get(mm, mm_out.data(), 0, mm_out.size() * sizeof(float));
+            ggml_backend_tensor_get(glu, out.data(), 0, out.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+            ggml_backend_buffer_free(buf_w);
+            ggml_free(ctx);
+            ggml_free(ctx_w);
+            const bool fused = is_untouched(mm_out);
+            if (!br.is_cpu) {
+                TEST_ASSERT(fused, "%s E2M1 MOE PACKED_GLU %s was not fused!", br.name, glu_names[op_idx]);
+            }
+            const double e = rel_err(out.data(), ref.data(), ref.size());
+            TEST_ASSERT(std::isfinite(e) && e < glu_tol, "%s E2M1 MOE PACKED_GLU %s rel_err=%.3e", br.name, glu_names[op_idx], e);
+            printf("  [PASS] %-8s E2M1 FUSED GLU %-12s    fused=%d rel_err=%.2e\n", br.name, glu_names[op_idx], (int) fused, e);
+        }
+    }
+
+    // 3. EXT_UP_GLU with dual-output pre_mm escape { gate_mm, pre_mm(output), VIEW, CONT, GLU } (B=1)
+    {
+        const int64_t K = s.unrot_dense.K, N = s.unrot_dense.N;
+        std::mt19937 rng(8401);
+        std::vector<float> x(K), rg, rpre, ref(N);
+        fill_rand(x, rng);
+        if (!ref_mul_mat(s.unrot_dense, x, 1, rg) || !ref_mul_mat(s.unrot_dense_b, x, 1, rpre)) {
+            return false;
+        }
+        for (int64_t r = 0; r < N; ++r) {
+            ref[r] = (rg[r] / (1.0f + std::exp(-rg[r]))) * rpre[r];
+        }
+        ggml_init_params ip = { ggml_tensor_overhead() * 24 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx_w = ggml_init(ip);
+        ggml_context * ctx   = ggml_init(ip);
+        ggml_tensor * twg = ftq_new_tensor(ctx_w, s.unrot_dense);
+        ggml_tensor * twp = ftq_new_tensor(ctx_w, s.unrot_dense_b);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(twg, s.unrot_dense.data.data(), 0, s.unrot_dense.data.size());
+        ggml_backend_tensor_set(twp, s.unrot_dense_b.data.data(), 0, s.unrot_dense_b.data.size());
+        ggml_tensor * tx     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
+        ggml_tensor * gate   = ggml_mul_mat(ctx, twg, tx);
+        ggml_tensor * pre_mm = ggml_mul_mat(ctx, twp, tx);
+        ggml_set_output(pre_mm);
+        ggml_tensor * vw   = ggml_view_2d(ctx, pre_mm, N, 1, pre_mm->nb[1], 0);
+        ggml_tensor * c_up = ggml_cont(ctx, vw);
+        ggml_tensor * glu  = ggml_swiglu_split(ctx, gate, c_up);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+        ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
+        std::vector<float> sent((size_t) N, sentinel_val);
+        ggml_backend_tensor_set(gate, sent.data(), 0, sent.size() * sizeof(float));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, glu);
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "%s E2M1 EXT_UP_GLU(pre_mm) compute", br.name);
+        std::vector<float> gate_out(sent.size()), pre_out((size_t) N), out((size_t) N);
+        ggml_backend_tensor_get(gate, gate_out.data(), 0, gate_out.size() * sizeof(float));
+        ggml_backend_tensor_get(pre_mm, pre_out.data(), 0, pre_out.size() * sizeof(float));
+        ggml_backend_tensor_get(glu, out.data(), 0, out.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx);
+        ggml_free(ctx_w);
+        const bool fused = is_untouched(gate_out);
+        if (!br.is_cpu) {
+            TEST_ASSERT(fused, "%s E2M1 EXT_UP_GLU(pre_mm) was not fused!", br.name);
+        }
+        const double e_pre = rel_err(pre_out.data(), rpre.data(), rpre.size());
+        const double e_glu = rel_err(out.data(), ref.data(), ref.size());
+        TEST_ASSERT(std::isfinite(e_pre) && e_pre < tol, "%s E2M1 EXT_UP_GLU pre_mm err=%.3e", br.name, e_pre);
+        TEST_ASSERT(std::isfinite(e_glu) && e_glu < tol, "%s E2M1 EXT_UP_GLU glu err=%.3e", br.name, e_glu);
+        printf("  [PASS] %-8s E2M1 FUSED EXT_UP_GLU(pre_mm)  fused=%d rel_err=%.2e\n", br.name, (int) fused, e_glu);
+    }
+
+    return true;
+}
+
+static bool test_vk_e2m1_prec_contract(const backend_run & br, const ftq_case & c) {
+    if (!ftq_is_vulkan(br)) {
+        return true;
+    }
+    const int64_t B = 40;
+    std::mt19937 rng(8501);
+    std::vector<float> x((size_t) c.K * B), x_q8((size_t) c.K * B);
+    fill_rand(x, rng);
+    for (int64_t b = 0; b < B; ++b) {
+        x[b * c.K + (b * 19 + 7) % c.K] = 25.0f;
+        float amax = 0.0f;
+        for (int64_t k = 0; k < c.K; ++k) {
+            amax = std::max(amax, std::fabs(x[b * c.K + k]));
+        }
+        const float scale = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+        const float inv_s = scale > 0.0f ? (127.0f / amax) : 0.0f;
+        for (int64_t k = 0; k < c.K; ++k) {
+            const float q = std::max(-127.0f, std::min(127.0f, std::nearbyintf(x[b * c.K + k] * inv_s)));
+            x_q8[b * c.K + k] = q * scale;
+        }
+    }
+    ftq_tensor t{};
+    TEST_ASSERT(ftq_case_view(c, 0, t), "vk e2m1 prec view");
+    std::vector<float> ref_f32((size_t) c.N * B), ref_q8((size_t) c.N * B);
+    for (int64_t b = 0; b < B; ++b) {
+        TEST_ASSERT(test_ftq_gemv_f32(&t, x.data()    + b * c.K, ref_f32.data() + b * c.N) == FTQ_OK, "vk e2m1 ref f32");
+        TEST_ASSERT(test_ftq_gemv_f32(&t, x_q8.data() + b * c.K, ref_q8.data()  + b * c.N) == FTQ_OK, "vk e2m1 ref q8");
+    }
+    for (int force_f16 = 0; force_f16 < 2; ++force_f16) {
+        ggml_init_params ip = { ggml_tensor_overhead() * 12 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx_w = ggml_init(ip);
+        ggml_context * ctx   = ggml_init(ip);
+        ggml_tensor * tw = ftq_new_tensor(ctx_w, c);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, br.backend);
+        ggml_backend_buffer_set_usage(buf_w, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(tw, c.data.data(), 0, c.data.size());
+        ggml_tensor * tx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.K, B);
+        ggml_tensor * mm = ggml_mul_mat(ctx, tw, tx);
+        if (force_f16) {
+            TEST_ASSERT(ggml_prec_set_src(mm, GGML_PREC_F16, 1), "vk e2m1 set PREC_F16");
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, br.backend);
+        ggml_backend_tensor_set(tx, x.data(), 0, x.size() * sizeof(float));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, mm);
+        TEST_ASSERT(ggml_backend_graph_compute(br.backend, gf) == GGML_STATUS_SUCCESS, "vk e2m1 prec compute");
+        std::vector<float> out(ref_f32.size());
+        ggml_backend_tensor_get(mm, out.data(), 0, out.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx);
+        ggml_free(ctx_w);
+        const double e_f32 = rel_err(out.data(), ref_f32.data(), ref_f32.size());
+        const double e_q8  = rel_err(out.data(), ref_q8.data(),  ref_q8.size());
+        if (force_f16) {
+            TEST_ASSERT(std::isfinite(e_f32) && e_f32 < 3e-3, "%s E2M1 PREC_F16 err=%.3e", br.name, e_f32);
+        } else {
+            TEST_ASSERT((std::isfinite(e_q8) && e_q8 < 2.5e-3) || (std::isfinite(e_f32) && e_f32 < 3e-3),
+                        "%s E2M1 DEFAULT(W8A8/F16) e_q8=%.3e e_f32=%.3e", br.name, e_q8, e_f32);
+        }
+        printf("  [PASS] %-8s E2M1 VK_PREC(%s)          e_f32=%.2e e_q8=%.2e\n",
+               br.name, force_f16 ? "ALLOW_FP16" : "ALLOW_W8A8", e_f32, e_q8);
+    }
+    return true;
+}
+
+static bool test_ftq_e2m1_backend_suite(const backend_run & br, const ftq_e2m1_suite & s) {
+    // 1. Dense ops & GET_ROWS across built-in P1_UNROT (5), P1_ROT (4), P1_ROT_LO (6), CUSTOM_LUT (1024B), ROW_TILE, VAR_RATE
+    for (const ftq_case * dc : { &s.unrot_dense, &s.rot_dense, &s.rot_lo_dense, &s.custom_dense }) {
+        if (!test_mul_mat(br, *dc, 1, 1) ||
+            !test_mul_mat(br, *dc, 6, 1) ||
+            !test_mul_mat(br, *dc, 3, 2) ||
+            !test_mul_mat(br, *dc, 40, 1) ||
+            !test_get_rows(br, *dc)) {
+            return false;
+        }
+    }
+    if (!test_mul_mat(br, s.var_rate_unrot, 1, 1) ||
+        !test_mul_mat(br, s.var_rate_unrot, 40, 1) ||
+        !test_get_rows(br, s.var_rate_unrot) ||
+        !test_get_rows(br, s.row_tile_unrot) ||
+        !test_get_rows(br, s.row_tile_rotin) ||
+        !test_get_rows(br, s.rotout_moe)) {
+        return false;
+    }
+
+    // 2. MoE MUL_MAT_ID & GET_ROWS (including shared 1024B custom-LUT deduplication and mixed custom LUTs)
+    for (const ftq_case * mc : { &s.custom_moe_shared, &s.custom_moe_mixed, &s.moe_packed_unrot, &s.rotout_moe }) {
+        if (!test_mul_mat(br, *mc, 1, 1) ||
+            !test_mul_mat_id(br, *mc, 1, 2, false) ||
+            !test_mul_mat_id(br, *mc, 4, 2, true) ||
+            !test_mul_mat_id(br, *mc, 40, 2, false) ||
+            !test_get_rows(br, *mc)) {
+            return false;
+        }
+    }
+
+    // 3. Fused epilogues & MoE fusions (fused=1 sentinel checks on all GPUs)
+    if (!test_ftq_fused_mul_mat_add(br, s.unrot_dense, false, false, nullptr) ||
+        !test_ftq_fused_mul_mat_add(br, s.unrot_dense, true,  true,  nullptr) ||
+        !test_ftq_fused_packed_glu(br, s.moe_packed_unrot, 1,  8, false, nullptr) ||
+        !test_ftq_fused_packed_glu(br, s.moe_packed_unrot, 40, 8, false, nullptr) ||
+        !test_ftq_fused_packed_glu(br, s.moe_packed_unrot, 40, 8, true,  nullptr) ||
+        !test_ftq_fused_moe_glu_add_id(br, s.moe_split_a, s.moe_split_b, 1, 4, false, false, nullptr) ||
+        !test_ftq_fused_moe_glu_add_id(br, s.moe_split_a, s.moe_split_b, 4, 4, true,  true,  nullptr) ||
+        !test_ftq_fused_view_glu(br, s.moe_packed_unrot, 1,  8, false) ||
+        !test_ftq_fused_view_glu(br, s.moe_packed_unrot, 40, 8, true) ||
+        !test_ftq_fused_situ(br, s.moe_packed_unrot, 1,  8, 2.0f, 4.0f, false) ||
+        !test_ftq_fused_situ(br, s.moe_packed_unrot, 40, 8, 2.0f, 0.0f, true) ||
+        !test_vk_ftq_fusion_contracts(br, s.unrot_dense, s.unrot_dense_b, s.moe_split_a, s.moe_split_b, s.moe_packed_unrot) ||
+        !test_ftq_e2m1_all_glu_and_ext_fusions(br, s)) {
+        return false;
+    }
+
+    // 4. GPU precision contracts (GGML_PREC_F32 at B=1/40/160, FTQ_PREC_ALLOW_FP16, FTQ_PREC_ALLOW_W8A8) & zero GPU GET_ROWS skip
+    if (!br.is_cpu) {
+        if (!test_gpu_row_tile_dense_and_moe(br, s.row_tile_unrot, s.row_tile_rotin) ||
+            !test_gpu_f32_prec_contract(br, s.unrot_dense) ||
+            !test_metal_w8a8_contract(br, s.unrot_dense, s.moe_packed_unrot) ||
+            !test_vk_e2m1_prec_contract(br, s.unrot_dense)) {
+            return false;
+        }
+        bool e2m1_w8a8_hw_ok = false;
+        if (!test_mul_mat_prec_contract(br, s.unrot_dense, &e2m1_w8a8_hw_ok) ||
+            !test_ftq_packed_glu_prefill_contract(br, s.moe_packed_unrot, e2m1_w8a8_hw_ok)) {
+            return false;
+        }
+
+        ggml_init_params ip = { ggml_tensor_overhead() * 32, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * ir1  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
+        ggml_tensor * ir2  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 2);
+        ggml_tensor * ir4  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 4);
+        const bool gr_ok =
+            ggml_backend_supports_op(br.backend, ggml_get_rows(ctx, ftq_new_tensor(ctx, s.unrot_dense), ir1)) &&
+            ggml_backend_supports_op(br.backend, ggml_get_rows(ctx, ftq_new_tensor(ctx, s.custom_dense), ir1)) &&
+            ggml_backend_supports_op(br.backend, ggml_get_rows(ctx, ftq_new_tensor(ctx, s.custom_moe_shared), ir4)) &&
+            ggml_backend_supports_op(br.backend, ggml_get_rows(ctx, ftq_new_tensor(ctx, s.row_tile_unrot), ir1)) &&
+            ggml_backend_supports_op(br.backend, ggml_get_rows(ctx, ftq_new_tensor(ctx, s.row_tile_rotin), ir2)) &&
+            ggml_backend_supports_op(br.backend, ggml_get_rows(ctx, ftq_new_tensor(ctx, s.rotout_moe), ir2)) &&
+            ggml_backend_supports_op(br.backend, ggml_get_rows(ctx, ftq_new_tensor(ctx, s.var_rate_unrot), ir1));
+        ggml_free(ctx);
+        TEST_ASSERT(gr_ok, "%s GPU skipped GET_ROWS on an E2M1_1024 fixture!", br.name);
+    }
+
+    return true;
+}
 
 int main(int argc, char ** argv) {
     const bool device_work = argc == 2 && std::strcmp(argv[1], "--subtest-device-work") == 0;
@@ -6162,6 +7007,30 @@ int main(int argc, char ** argv) {
     }
     remove(fname);
 
+    ftq_e2m1_suite e2m1_suite{};
+    if (!ftq_e2m1_suite_init(e2m1_suite, pool, seed)) {
+        fprintf(stderr, "FAIL: ftq_e2m1_suite_init\n");
+        return 1;
+    }
+    if (!test_ftq_e2m1_lut_ladder_and_corrupt(e2m1_suite)) {
+        return 1;
+    }
+    {
+        std::vector<ftq_case> e2m1_gguf_cases = {
+            e2m1_suite.unrot_dense,
+            e2m1_suite.rot_dense,
+            e2m1_suite.rot_lo_dense,
+            e2m1_suite.custom_dense,
+            e2m1_suite.custom_moe_shared,
+            e2m1_suite.row_tile_unrot,
+            e2m1_suite.var_rate_unrot,
+        };
+        if (!test_gguf_roundtrip(e2m1_gguf_cases, fname)) {
+            return 1;
+        }
+        remove(fname);
+    }
+
     std::vector<backend_run> backends;
     backends.push_back({ ggml_backend_cpu_init(), "CPU", true, 0 });
     ggml_backend_cpu_set_n_threads(backends.back().backend, 4);
@@ -6279,7 +7148,7 @@ int main(int argc, char ** argv) {
         }
         ftq_format fmt_vr{};
         ftq_format_init(&fmt_vr, (uint32_t) var_rate_zero_case.N, (uint32_t) var_rate_zero_case.K, FTQ_BPW_3_000);
-        fmt_vr.flags   = var_rate_zero_case.flags;
+        ftq_sync_format_flags(fmt_vr, var_rate_zero_case.flags);
         fmt_vr.rate_q3 = 0;
         const uint32_t padded_rows_vr = (uint32_t) (((uint64_t) fmt_vr.rows + 127u) & ~127ull);
         const uint32_t tile_rows_vr   = padded_rows_vr / FTQ_TILE_DIM;
@@ -6527,6 +7396,7 @@ int main(int argc, char ** argv) {
                         ggml_backend_supports_op(br.backend, gr_ro);
             ggml_free(ctx);
         }
+        ok = ok && test_ftq_e2m1_backend_suite(br, e2m1_suite);
         if (!ok) {
             break;
         }

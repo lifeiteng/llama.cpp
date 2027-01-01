@@ -386,10 +386,11 @@ class GGUFReader:
                 if (has_lut & ~1) != 0:
                     raise ValueError(f'FTQ tensor {tensor_name} has invalid LUT flag')
                 rmult = 128 if (flags & 2) else 16
-                cmult = 128 if (flags & 1) else 16
-                pr = ((rows + rmult - 1) // rmult) * rmult
-                pc = ((cols + cmult - 1) // cmult) * cmult
-                lut_sizes = {0: 2048, 1: 1024, 2: 4096, 3: 2048}
+                cmult = 128 if (flags & (1 | 16)) else 16
+                pr = rows if (flags & (16 | 32)) else ((rows + rmult - 1) // rmult) * rmult
+                pc = cols if (flags & 32) else ((cols + cmult - 1) // cmult) * cmult
+                tile_rows = pr if (flags & 16) else (pr // 16)
+                lut_sizes = {0: 2048, 1: 1024, 2: 4096, 3: 2048, 4: 1024}
                 off = 64
                 off = (off + payload_bytes + 15) & ~15
                 off = (off + scales_bytes + 15) & ~15
@@ -402,7 +403,7 @@ class GGUFReader:
                 if flags & 2:
                     off = (off + pr // 8 + 15) & ~15
                 if flags & 4:
-                    off = (off + (pr // 16) * 16 + 15) & ~15
+                    off = (off + tile_rows * 16 + 15) & ~15
                 n_bytes = off * n_mats
             else:
                 block_size, type_size = GGML_QUANT_SIZES[ggml_type]

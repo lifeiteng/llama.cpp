@@ -3075,7 +3075,7 @@ static int ggml_metal_op_mul_mat_ftq(ggml_metal_op_t ctx, int idx) {
         if (n_reduce > 1) {
             const ggml_tensor * mm    = ctx->node(idx);
             const ggml_tensor * mul   = ctx->node(idx + 1);
-            const ggml_tensor * probs = mul->src[1];
+            const ggml_tensor * probs = (mul->src[0] == mm) ? mul->src[1] : mul->src[0];
             const ggml_tensor * dst   = ctx->node(idx + n_reduce - 1);
             const ggml_tensor * res   = nullptr;
             if (n_reduce == (int) mm->ne[1] + 2) {
