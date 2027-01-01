@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  FTQ_REV: ef25823ce63cfd32c88d7117b5dd8705ce4c7430
+  FTQ_REV: 2335511d35ad4450924e0cd0b222dc2a35c439b9
 
 jobs:
   integration:
