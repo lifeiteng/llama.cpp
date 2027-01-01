@@ -2697,12 +2697,23 @@ static bool ggml_cuda_ftq_match_fusion(const ggml_cgraph * cgraph, int i, ggml_c
     }
 
     // Pattern 3e: { MUL_MAT, VIEW, CONT, GLU } (skip = 3, external up)
-    if (op == GGML_OP_MUL_MAT &&
-        ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_GLU }, { i + 3 })) {
+    // Check VIEW+CONT+GLU explicitly so vw->view_src can reference an activation tensor computed earlier in the graph.
+    if (op == GGML_OP_MUL_MAT && i + 3 < cgraph->n_nodes) {
         ggml_tensor * vw  = cgraph->nodes[i + 1];
         ggml_tensor * c   = cgraph->nodes[i + 2];
         ggml_tensor * glu = cgraph->nodes[i + 3];
-        if (c->src[0] == vw && c->type == GGML_TYPE_F32 && ggml_are_same_shape(c, vw) &&
+        if (vw->op == GGML_OP_VIEW && c->op == GGML_OP_CONT && glu->op == GGML_OP_GLU &&
+            (first->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+            (vw->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+            (c->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+            (glu->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+            (first->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            (vw->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            (c->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            ggml_node_get_use_count(cgraph, i) == 1 &&
+            ggml_node_get_use_count(cgraph, i + 1) == 1 &&
+            ggml_node_get_use_count(cgraph, i + 2) == 1 &&
+            c->src[0] == vw && c->type == GGML_TYPE_F32 && ggml_are_same_shape(c, vw) &&
             glu->src[0] == first && glu->src[1] == c && !touches_interior_n(vw->view_src, 4)) {
             out.kind    = ggml_cuda_ftq_match::EXT_UP_GLU;
             out.skip    = 3;
